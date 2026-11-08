@@ -2,6 +2,10 @@
     color: #ff8a3d;
 }
 
+.ehr-native-bulk-hidden {
+    display: none !important;
+}
+
 .ehr-setting-row small,
 .ehr-mode-row small {
     display: block;
@@ -39,6 +43,22 @@
 
 .ehr-mode-row select {
     max-width: 13rem;
+}
+
+.ehr-script-policy > * + * {
+    margin-top: 0.65rem;
+}
+
+.ehr-single-update-controls {
+    align-items: center;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.4rem;
+    min-width: 0;
+}
+
+.ehr-single-update-controls button {
+    white-space: nowrap;
 }
 
 .ehr-protocol {
@@ -115,6 +135,10 @@
 
     .ehr-mode-row select {
         max-width: none;
+        width: 100%;
+    }
+
+    .ehr-single-update-controls {
         width: 100%;
     }
 }

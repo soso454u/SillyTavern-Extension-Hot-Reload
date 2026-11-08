@@ -7,7 +7,7 @@ import * as helper from '../lib/tavern-helper.js';
 
 // Exercise the actual orchestrator with host/network boundaries replaced.
 const source = await readFile(new URL('../index.js', import.meta.url), 'utf8');
-const updateSource = source.slice(source.indexOf('async function updateOne('), source.indexOf('\nasync function updateAllVisible('));
+const updateSource = source.slice(source.indexOf('async function updateOne('), source.indexOf('\nasync function updateAllInstalled('));
 
 function fixture(overrides = {}) {
     const calls = [];
@@ -112,6 +112,7 @@ test('force mode bypasses multi-file fallback, prepares first and cleans tracked
     assert.ok(prepare < dispose && dispose < freshImport);
     assert.equal(f.context.runtimeModules.get('third-party/Demo').version, 2);
     assert.equal(f.context.pendingApplications.size, 0);
+    assert.equal(f.calls.some(([name, token]) => name === 'import' && !token), false);
 });
 
 test('graph preparation failure preserves old runtime and can retry an already updated repository', async () => {
@@ -168,30 +169,51 @@ test('safe mode retains its verified restart fallback and force bulk override is
 });
 
 test('disabled extensions update files without importing scripts or preparing graphs', async () => {
-    const f = fixture({ extension_settings: { disabledExtensions: ['third-party/Demo'] } });
+    const f = fixture({
+        extension_settings: { disabledExtensions: ['third-party/Demo'] },
+        fetchFreshManifest: async () => ({ js: 'changed-entry.js', version: '2' }),
+    });
     const result = await f.update('Demo');
     assert.equal(result.status, 'updated-disabled');
     assert.equal(f.calls.some(([name]) => ['import', 'prepare', 'dispose'].includes(name)), false);
 });
 
-test('force batch keeps one policy and never schedules restart for unapplied updates', async () => {
-    const start = source.indexOf('async function updateAllVisible(');
+test('the no-refresh batch checks every installed third-party extension and never schedules restart', async () => {
+    const start = source.indexOf('async function updateAllInstalled(');
     const fn = source.slice(start, source.indexOf('\nfunction scheduleEnsureUi(', start));
     const calls = [];
-    const button = { disabled: false, querySelector: () => null };
+    const button = { disabled: false, classList: { contains: () => false }, querySelector: () => null };
     const context = {
-        settings: { mode: 'safe', seamlessFallback: true }, shouldAutoRestartUpdate: core.shouldAutoRestartUpdate,
-        document: { querySelectorAll: () => [{ dataset: { name: 'one' } }, { dataset: { name: 'two' } }] },
-        updateOne: async (_id, _button, options) => {
-            calls.push(options.mode);
-            return { status: 'needs-page-reload', updateVerified: true, allowAutoRestart: false };
+        ...core, BULK_BUTTON_CLASS: 'bulk', bulkUpdating: false,
+        settings: { mode: 'safe', seamlessFallback: true },
+        getInstalledUpdateTargets: () => [{ id: 'third-party/one' }, { id: 'third-party/two' }],
+        updateOne: async (id, _button, options) => {
+            calls.push([id, options.mode]);
+            return id.endsWith('/one') ? { status: 'up-to-date' }
+                : { status: 'needs-page-reload', updateVerified: true, allowAutoRestart: false };
         },
         notify: (_type, message) => calls.push(message),
         requestSeamlessRestart: async () => { throw new Error('Unexpected navigation'); },
     };
     const updateAll = vm.runInNewContext(`(${fn})`, context);
     await updateAll(button, { mode: 'force' });
-    assert.deepEqual(calls.slice(0, 2), ['force', 'force']);
-    assert.match(calls[2], /2 个未能热应用/);
+    assert.deepEqual(calls.slice(0, 2), [['third-party/one', 'force'], ['third-party/two', 'force']]);
+    assert.match(calls[2], /1 个已是最新，1 个待手动刷新/);
     assert.equal(button.disabled, false);
+});
+
+test('defaults existing installs to no-refresh once, then respects the chosen mode', () => {
+    const defaultsStart = source.indexOf('const DEFAULT_SETTINGS = ');
+    const defaults = source.slice(defaultsStart, source.indexOf('\nconst { extension_settings', defaultsStart));
+    const start = source.indexOf('function loadSettings(');
+    const fn = source.slice(start, source.indexOf('\nfunction persistSettings(', start));
+    const extension_settings = { test: { mode: 'safe', interceptUpdateButtons: false } };
+    const context = { extension_settings, MODULE_ID: 'test', HOT_RELOAD_MODE: core.HOT_RELOAD_MODE };
+    const load = vm.runInNewContext(`${defaults}\nlet settings;\n(${fn})`, context);
+    load();
+    assert.equal(extension_settings.test.mode, 'force');
+    assert.equal(extension_settings.test.interceptUpdateButtons, false);
+    extension_settings.test.mode = 'safe';
+    load();
+    assert.equal(extension_settings.test.mode, 'safe');
 });

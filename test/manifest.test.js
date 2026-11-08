@@ -27,7 +27,7 @@ test('intercepts the native update-all control before its unconditional reload p
     const entrySource = await readFile(entryUrl, 'utf8');
 
     assert.match(entrySource, /function findNativeUpdateAllControl\s*\(/);
-    assert.match(entrySource, /if \(updateAllButton\) \{\s*void updateAllVisible\(button\);/s);
+    assert.match(entrySource, /if \(updateAllButton\) \{\s*void updateAllInstalled\(button,/s);
     assert.match(entrySource, /document\.addEventListener\('click', captureUpdateClick, true\)/);
 });
 

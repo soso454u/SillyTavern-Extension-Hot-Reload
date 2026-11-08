@@ -22,6 +22,8 @@ import {
     hasSelfManagedModules,
     isSameAsset,
     isUpdateAllLabel,
+    isUpdateEnabledLabel,
+    listThirdPartyIds,
     normalizeRepositoryUpdateResult,
     normalizeDrawerTitle,
     normalizeExternalId,
@@ -31,16 +33,18 @@ import {
     stripRestartNavigationToken,
     toInternalId,
     withCacheBuster,
-} from './lib/core.js?v=1.7.0';
-import { getRuntimeSupervisor } from './lib/runtime-supervisor.js?v=1.7.0';
-import { prepareModuleGraph } from './lib/module-graph.js?v=1.7.0';
-import { isTavernHelperManifest, prepareTavernHelperHandoff, readTavernHelperVersion, usesStartupOnlyChatSurface } from './lib/tavern-helper.js?v=1.7.0';
+} from './lib/core.js?v=1.8.0';
+import { getRuntimeSupervisor } from './lib/runtime-supervisor.js?v=1.8.0';
+import { prepareModuleGraph } from './lib/module-graph.js?v=1.8.0';
+import { isTavernHelperManifest, prepareTavernHelperHandoff, readTavernHelperVersion, usesStartupOnlyChatSurface } from './lib/tavern-helper.js?v=1.8.0';
 
-const PLUGIN_VERSION = '1.7.0';
+const PLUGIN_VERSION = '1.8.0';
 const MODULE_ID = 'extension_hot_reload';
 const LOG_PREFIX = '[Extension Hot Reload]';
 const ROOT_ID = 'extension-hot-reload-settings';
 const BULK_BUTTON_CLASS = 'extension-hot-reload-all';
+const NATIVE_BULK_HIDDEN_CLASS = 'ehr-native-bulk-hidden';
+const SINGLE_TARGET_ID = 'extension-hot-reload-target';
 const RESTART_OVERLAY_ID = 'extension-hot-reload-restart-overlay';
 const RESTART_STATE_KEY = 'extension-hot-reload:restart-state';
 const RESTART_STATE_MAX_AGE = 2 * 60 * 1000;
@@ -59,7 +63,8 @@ const DEFAULT_SETTINGS = Object.freeze({
     reloadStyles: true,
     seamlessFallback: true,
     managedReload: true,
-    mode: HOT_RELOAD_MODE.SAFE,
+    mode: HOT_RELOAD_MODE.FORCE,
+    modePreferenceVersion: 1,
     verboseLogging: false,
 });
 
@@ -93,6 +98,7 @@ let lateRestoreTimer = null;
 let restoreInteractionHandler = null;
 let generationResumeHandler = null;
 let restartPending = false;
+let bulkUpdating = false;
 
 function log(...args) {
     if (settings?.verboseLogging) {
@@ -112,9 +118,10 @@ function notify(type, message, title = '扩展热更新') {
 function loadSettings() {
     const saved = extension_settings[MODULE_ID];
     settings = Object.assign({}, DEFAULT_SETTINGS, saved && typeof saved === 'object' ? saved : {});
-    if (!Object.values(HOT_RELOAD_MODE).includes(settings.mode)) {
-        settings.mode = HOT_RELOAD_MODE.SAFE;
+    if (saved?.modePreferenceVersion !== DEFAULT_SETTINGS.modePreferenceVersion || !Object.values(HOT_RELOAD_MODE).includes(settings.mode)) {
+        settings.mode = DEFAULT_SETTINGS.mode;
     }
+    settings.modePreferenceVersion = DEFAULT_SETTINGS.modePreferenceVersion;
     extension_settings[MODULE_ID] = settings;
 }
 
@@ -175,6 +182,64 @@ function checkboxRow(label, key, help) {
     return row;
 }
 
+function getInstalledUpdateTargets() {
+    return listThirdPartyIds(extensionsApi.extensionTypes, extensionsApi.extensionNames).map((id) => {
+        const manifest = runtimeManifests.get(id) ?? extensionsApi.getExtensionManifest?.(id);
+        return { id, label: manifest?.display_name || id.slice('third-party/'.length) };
+    }).sort((a, b) => a.label.localeCompare(b.label) || a.id.localeCompare(b.id));
+}
+
+function refreshSingleUpdateTargets() {
+    const select = document.getElementById(SINGLE_TARGET_ID);
+    if (!select || select.disabled) return;
+    const targets = getInstalledUpdateTargets();
+    const options = [{ id: '', label: targets.length ? '选择插件' : '暂无第三方插件' }, ...targets];
+    const current = select.value;
+    if (select.options.length !== options.length || options.some(({ id, label }, i) => select.options[i]?.value !== id || select.options[i]?.text !== label)) {
+        select.replaceChildren(...options.map(({ id, label }) => new Option(label, id)));
+        select.value = targets.some(({ id }) => id === current) ? current : '';
+    }
+    select.nextElementSibling.disabled = !select.value;
+}
+
+function makeSingleUpdateRow() {
+    const row = document.createElement('div');
+    row.className = 'ehr-mode-row';
+    const label = document.createElement('label');
+    label.htmlFor = SINGLE_TARGET_ID;
+    label.textContent = '单独更新';
+    const controls = document.createElement('div');
+    controls.className = 'ehr-single-update-controls';
+    const select = document.createElement('select');
+    select.id = SINGLE_TARGET_ID;
+    select.className = 'text_pole';
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'menu_button';
+    button.textContent = '不刷新更新';
+    button.disabled = true;
+    select.addEventListener('focus', refreshSingleUpdateTargets);
+    select.addEventListener('change', () => { button.disabled = !select.value; });
+    button.addEventListener('click', async () => {
+        const id = select.value;
+        if (!id || select.disabled) return;
+        select.disabled = true;
+        button.disabled = true;
+        button.textContent = '更新中…';
+        try {
+            const result = await updateOne(id, button, { mode: HOT_RELOAD_MODE.FORCE });
+            if (result.status === 'busy') notify('info', '这个插件正在处理中。');
+        } finally {
+            select.disabled = false;
+            button.textContent = '不刷新更新';
+            refreshSingleUpdateTargets();
+        }
+    });
+    controls.append(select, button);
+    row.append(label, controls);
+    return row;
+}
+
 function renderSettings() {
     const host = getSettingsHost();
     if (!host) {
@@ -204,44 +269,35 @@ function renderSettings() {
 
     const intro = document.createElement('div');
     intro.className = 'ehr-notice';
-    intro.textContent = '安全模式允许无感重启。选择“强制热更新（不刷新）”或使用同名批量按钮，可尝试在当前页面换新入口和本地子模块；失败只提示，不自动刷新。';
+    intro.textContent = '更新默认不刷新。能直接生效的插件会立即换新，其他插件会提示稍后手动刷新。';
 
     body.append(
         intro,
         checkboxRow('接管单个扩展的更新按钮', 'interceptUpdateButtons', '点击原下载图标时执行智能热更新。'),
         checkboxRow('接管扩展删除按钮', 'interceptDeleteButtons', '删除后立即卸载；不兼容脚本自动无感重启。'),
-        checkboxRow('显示“智能热更新全部”', 'showBulkButton', '在扩展管理器工具栏加入一个火焰按钮。'),
+        checkboxRow('显示“更新全部（不刷新）”', 'showBulkButton', '在扩展管理器里一次检查所有第三方插件。'),
         checkboxRow('立即替换样式文件', 'reloadStyles', 'CSS 可安全热替换，通常无需刷新页面。'),
         checkboxRow('自动托管式热载入', 'managedReload', '追踪可逆的事件、计时器、Observer 和 DOM；发现不可逆风险时不会强行热载入。'),
-        checkboxRow('不兼容脚本自动无感重启', 'seamlessFallback', '保存输入和聊天位置，自动刷新运行环境并恢复；目标扩展无需适配。'),
+        checkboxRow('兼容模式允许自动重启', 'seamlessFallback', '需要重启时保存输入和聊天位置，回来后恢复。'),
     );
 
     const modeRow = document.createElement('label');
     modeRow.className = 'ehr-mode-row';
     const modeText = document.createElement('span');
-    modeText.innerHTML = '<strong>脚本策略</strong><small>强制模式先回收已追踪资源，但未追踪的全局修改和监听器仍可能残留。失败保持页面，需手动处理。</small>';
+    modeText.innerHTML = '<strong>脚本策略</strong><small>普通更新按钮使用这个设置。</small>';
     const select = document.createElement('select');
     select.className = 'text_pole';
-    select.append(new Option('安全模式（允许无感重启）', HOT_RELOAD_MODE.SAFE), new Option('强制热更新（不刷新）', HOT_RELOAD_MODE.FORCE));
+    select.append(new Option('不刷新（默认）', HOT_RELOAD_MODE.FORCE), new Option('兼容模式（必要时重启）', HOT_RELOAD_MODE.SAFE));
     select.value = settings.mode;
     select.addEventListener('change', () => {
         settings.mode = select.value;
         persistSettings();
     });
     modeRow.append(modeText, select);
-    body.append(modeRow, checkboxRow('输出详细日志', 'verboseLogging', '在浏览器控制台记录热更新的每个阶段。'));
-
-    if (Object.hasOwn(extensionsApi.extensionTypes ?? {}, 'third-party/JS-Slash-Runner') || readTavernHelperVersion(globalThis)) {
-        const helperUpdate = document.createElement('button');
-        helperUpdate.type = 'button';
-        helperUpdate.className = 'menu_button';
-        helperUpdate.textContent = '热更新酒馆助手（不刷新）';
-        helperUpdate.title = '检查更新并尝试换新酒馆助手；不能在当前页换新时只提示';
-        helperUpdate.addEventListener('click', () => {
-            void updateOne('JS-Slash-Runner', helperUpdate, { mode: HOT_RELOAD_MODE.FORCE });
-        });
-        body.append(helperUpdate);
-    }
+    const policy = document.createElement('div');
+    policy.className = 'ehr-script-policy';
+    policy.append(modeRow, makeSingleUpdateRow());
+    body.append(policy, checkboxRow('输出详细日志', 'verboseLogging', '在浏览器控制台记录热更新的每个阶段。'));
 
     const protocol = document.createElement('p');
     protocol.className = 'ehr-protocol';
@@ -257,35 +313,38 @@ function renderSettings() {
 
     root.append(header, body);
     host.append(root);
+    refreshSingleUpdateTargets();
     return true;
 }
 
-function makeBulkButton(mode = '') {
+function makeBulkButton() {
     const button = document.createElement('button');
     button.type = 'button';
     button.className = `menu_button menu_button_icon ${BULK_BUTTON_CLASS}`;
-    button.dataset.ehrMode = mode || 'settings';
-    button.title = mode ? '尝试更新全部插件及本地子模块；失败保持页面，不自动刷新' : '按当前脚本策略更新全部扩展';
+    button.title = '检查所有已安装的第三方插件，更新时保持当前页面';
     const icon = document.createElement('i');
     icon.className = 'fa-solid fa-fire-flame-curved fa-fw';
     const label = document.createElement('span');
-    label.textContent = mode ? '强制热更新全部（不刷新）' : '智能热更新全部';
+    label.textContent = '更新全部（不刷新）';
     button.append(icon, label);
     button.addEventListener('click', (event) => {
         event.preventDefault();
         event.stopPropagation();
-        void updateAllVisible(button, mode ? { mode } : {});
+        void updateAllInstalled(button, { mode: HOT_RELOAD_MODE.FORCE });
     });
     return button;
 }
 
-function isUpdateAllControl(control) {
-    return [
+function bulkUpdateScope(control) {
+    const labels = [
         control.dataset?.i18n,
         control.getAttribute?.('aria-label'),
         control.getAttribute?.('title'),
         control.textContent,
-    ].some(isUpdateAllLabel);
+    ];
+    if (labels.some(isUpdateAllLabel)) return 'all';
+    if (labels.some(isUpdateEnabledLabel)) return 'enabled';
+    return '';
 }
 
 function findManagerToolbars() {
@@ -295,7 +354,7 @@ function findManagerToolbars() {
         const popup = manager.closest('.popup, dialog, .dialogue_popup, #dialogue_popup');
         const scope = popup ?? manager;
         const controls = scope.querySelectorAll('button, .menu_button, [role="button"]');
-        const updateAllControl = [...controls].find(isUpdateAllControl);
+        const updateAllControl = [...controls].find((control) => bulkUpdateScope(control) === 'all');
         if (!updateAllControl) continue;
 
         const toolbar = updateAllControl.closest(
@@ -323,15 +382,21 @@ function decorateManager() {
     document.querySelectorAll(`.${BULK_BUTTON_CLASS}`).forEach((button) => {
         button.classList.toggle('displayNone', !settings?.showBulkButton);
     });
+    const hideNative = settings?.showBulkButton && settings.interceptUpdateButtons;
+    if (!hideNative) {
+        document.querySelectorAll(`.${NATIVE_BULK_HIDDEN_CLASS}`).forEach((button) => button.classList.remove(NATIVE_BULK_HIDDEN_CLASS));
+    }
     if (!settings?.showBulkButton) {
         return;
     }
     for (const toolbar of findManagerToolbars()) {
-        if (!toolbar.querySelector(`.${BULK_BUTTON_CLASS}[data-ehr-mode="settings"]`)) {
+        if (!toolbar.querySelector(`.${BULK_BUTTON_CLASS}`)) {
             toolbar.prepend(makeBulkButton());
         }
-        if (!toolbar.querySelector(`.${BULK_BUTTON_CLASS}[data-ehr-mode="force"]`)) {
-            toolbar.append(makeBulkButton(HOT_RELOAD_MODE.FORCE));
+        if (hideNative) {
+            toolbar.querySelectorAll('button, .menu_button, [role="button"]').forEach((control) => {
+                if (bulkUpdateScope(control)) control.classList.add(NATIVE_BULK_HIDDEN_CLASS);
+            });
         }
     }
 }
@@ -339,6 +404,8 @@ function decorateManager() {
 function ensureUi() {
     if (!document.getElementById(ROOT_ID)) {
         renderSettings();
+    } else {
+        refreshSingleUpdateTargets();
     }
     decorateManager();
 }
@@ -356,7 +423,7 @@ function findNativeUpdateAllControl(event) {
     const control = event.target.closest('button, .menu_button, [role="button"]');
     if (!(control instanceof HTMLElement)
         || control.classList.contains(BULK_BUTTON_CLASS)
-        || !isUpdateAllControl(control)) {
+        || !bulkUpdateScope(control)) {
         return null;
     }
     return findManagerToolbars().some((toolbar) => toolbar.contains(control)) ? control : null;
@@ -379,7 +446,7 @@ function captureUpdateClick(event) {
     event.stopPropagation();
     event.stopImmediatePropagation();
     if (updateAllButton) {
-        void updateAllVisible(button);
+        void updateAllInstalled(button, { enabledOnly: bulkUpdateScope(button) === 'enabled' });
         return;
     }
     if (updateButton) {
@@ -1228,14 +1295,13 @@ async function updateOne(rawId, button = null, options = {}) {
         const isGlobal = resolveExtensionType(extensionsApi.extensionTypes, externalId) === 'global';
         const isDisabled = extension_settings.disabledExtensions?.includes(internalId) ?? false;
         const isHelper = isTavernHelperManifest(oldManifest);
-        // The current upstream helper has no cleanup export. Its mounted
-        // application is the old runtime; importing by URL need not recreate it.
-        const helperHasCleanupHook = ['hot_reload', 'unload', 'disable'].some((key) => typeof oldManifest.hooks?.[key] === 'string');
-        const oldModule = !isDisabled && oldManifest.js && (!isHelper || helperHasCleanupHook)
+        // No need to import the old entry when there is no hook to call.
+        const hasOldRuntimeHook = ['hot_reload', 'unload', 'disable', 'update'].some((key) => typeof oldManifest.hooks?.[key] === 'string');
+        const oldModule = !isDisabled && oldManifest.js && hasOldRuntimeHook
             ? await importExtensionModule(internalId, oldManifest)
             : null;
         const cleanupHook = oldModule ? findCleanupHook(oldManifest, oldModule) : null;
-        const managedAssessment = isHelper ? { eligible: false, reason: 'helper-requires-handoff' }
+        const managedAssessment = isHelper || forceReload ? { eligible: false, reason: 'managed-audit-not-needed' }
             : await assessManagedRuntime(internalId, oldManifest, isDisabled, cleanupHook);
         let policy = classifyScriptReload({
             hasScript: Boolean(oldManifest.js),
@@ -1273,7 +1339,7 @@ async function updateOne(rawId, button = null, options = {}) {
         const manifestStructureChanges = findManifestStructureChanges(oldManifest, newManifest);
         if (!isDisabled && usesStartupOnlyChatSurface(globalThis.__TAURITAVERN__, oldManifest, newManifest)) {
             policy = { reloadScript: false, needsPageReload: true, reason: 'startup-only-chat-surface' };
-        } else if (manifestStructureChanges.length > 0 || (isHelper && !isTavernHelperManifest(newManifest))) {
+        } else if (!isDisabled && (manifestStructureChanges.length > 0 || (isHelper && !isTavernHelperManifest(newManifest)))) {
             policy = { reloadScript: false, needsPageReload: true, reason: 'manifest-structure-changed' };
             log('Manifest structure changes require a seamless restart', { externalId, manifestStructureChanges });
         }
@@ -1484,40 +1550,54 @@ async function updateOne(rawId, button = null, options = {}) {
     }
 }
 
-async function updateAllVisible(button, options = {}) {
-    if (button.disabled) return;
-    options = { ...options, mode: options.mode ?? settings.mode };
-    const targets = [...document.querySelectorAll('.extensions_info .extension_block .btn_update:not(.displayNone)')]
-        .map((item) => item.dataset.name)
-        .filter(Boolean);
+async function updateAllInstalled(button, options = {}) {
+    if (button.disabled || bulkUpdating) return;
+    const mode = options.mode ?? settings.mode;
+    const targets = getInstalledUpdateTargets().filter(({ id }) => !options.enabledOnly || !extension_settings.disabledExtensions?.includes(id));
     if (!targets.length) {
-        notify('info', '当前列表里没有检测到可用更新。请等扩展检查完成后再试一次。');
+        notify('info', '没有已安装的第三方插件。');
         return;
     }
 
+    bulkUpdating = true;
     button.disabled = true;
     button.querySelector('i')?.classList.add('fa-spin');
+    const label = button.classList.contains(BULK_BUTTON_CLASS) ? button.querySelector('span') : null;
+    const originalLabel = label?.textContent;
     const results = [];
-    for (const id of targets) {
-        results.push(await updateOne(id, null, { ...options, quiet: true }));
+    try {
+        for (const { id } of targets) {
+            if (label) label.textContent = `更新中 ${results.length + 1}/${targets.length}`;
+            const result = await updateOne(id, null, { mode, quiet: true }).catch((error) => {
+                console.error(LOG_PREFIX, `Could not update ${id}:`, error);
+                return { status: 'failed' };
+            });
+            results.push(result);
+        }
+    } finally {
+        bulkUpdating = false;
+        button.disabled = false;
+        button.querySelector('i')?.classList.remove('fa-spin');
+        if (label) label.textContent = originalLabel;
     }
-    button.disabled = false;
-    button.querySelector('i')?.classList.remove('fa-spin');
 
-    const failed = results.filter((item) => item.status === 'failed').length;
-    const unverified = results.filter((item) => item.status === 'updated-unverified').length;
-    const needsReload = results.filter(shouldAutoRestartUpdate).length;
-    const manualReload = results.filter((item) => item.status === 'needs-page-reload' && item.allowAutoRestart === false).length;
-    const hot = results.filter((item) => ['hot-reloaded', 'managed-reloaded', 'force-reloaded', 'style-reloaded', 'updated-disabled'].includes(item.status)).length;
-    const unresolvedText = (unverified ? `，${unverified} 个结果未验证且不会自动重启` : '')
-        + (manualReload ? `，${manualReload} 个未能热应用（页面未刷新，需手动处理）` : '');
-    const summary = settings.seamlessFallback && needsReload
-        ? `完成 ${results.length} 个：${hot} 个已直接应用，${needsReload} 个将通过一次无感重启应用，${failed} 个失败${unresolvedText}。`
-        : `完成 ${results.length} 个：${hot} 个已直接应用，${needsReload} 个脚本需稍后刷新，${failed} 个失败${unresolvedText}。`;
-    notify(failed || unverified || manualReload ? 'warning' : needsReload ? 'warning' : 'success', summary, '批量热更新完成');
-    if (needsReload && settings.seamlessFallback) {
-        const names = results.filter(shouldAutoRestartUpdate).map((item) => item.displayName);
-        await requestSeamlessRestart(names);
+    const count = (...statuses) => results.filter(({ status }) => statuses.includes(status)).length;
+    const restart = mode !== HOT_RELOAD_MODE.FORCE && settings.mode !== HOT_RELOAD_MODE.FORCE && settings.seamlessFallback
+        ? results.filter(shouldAutoRestartUpdate) : [];
+    const pending = count('needs-page-reload');
+    const failed = count('failed', 'updated-unverified');
+    const summary = [
+        [count('hot-reloaded', 'managed-reloaded', 'force-reloaded', 'style-reloaded'), '已生效'],
+        [count('files-updated', 'updated-disabled'), '已更新文件'],
+        [count('up-to-date'), '已是最新'],
+        [pending - restart.length, '待手动刷新'],
+        [restart.length, '将在重启后生效'],
+        [failed, '失败或未确认'],
+        [count('busy'), '正在处理中'],
+    ].filter(([total]) => total > 0).map(([total, label]) => `${total} 个${label}`).join('，');
+    notify(failed || pending ? 'warning' : 'success', `${summary}。`, '检查更新完成');
+    if (restart.length) {
+        await requestSeamlessRestart(restart.map((item) => item.displayName));
     }
 }
 
@@ -1579,6 +1659,7 @@ function teardown() {
     document.getElementById(ROOT_ID)?.remove();
     document.getElementById(RESTART_OVERLAY_ID)?.remove();
     document.querySelectorAll(`.${BULK_BUTTON_CLASS}`).forEach((button) => button.remove());
+    document.querySelectorAll(`.${NATIVE_BULK_HIDDEN_CLASS}`).forEach((button) => button.classList.remove(NATIVE_BULK_HIDDEN_CLASS));
     initialized = false;
 }
 

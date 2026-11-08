@@ -14,6 +14,8 @@ import {
     hasSelfManagedModules,
     isSameAsset,
     isUpdateAllLabel,
+    isUpdateEnabledLabel,
+    listThirdPartyIds,
     normalizeRepositoryUpdateResult,
     normalizeDrawerTitle,
     normalizeExternalId,
@@ -33,6 +35,14 @@ test('normalizes SillyTavern extension ids', () => {
     assert.throws(() => normalizeExternalId('../Demo'));
 });
 
+test('installed update inventory includes local, global and legacy third-party extensions once', () => {
+    assert.deepEqual(listThirdPartyIds({
+        'third-party/Global': 'global', 'third-party/Local': 'local', regex: 'system',
+    }, ['third-party/Local', 'third-party/Legacy', 'third-party/../Invalid', 'third-party/', 'vectors']), [
+        'third-party/Global', 'third-party/Local', 'third-party/Legacy',
+    ]);
+});
+
 test('normalizes extension drawer titles for restart matching', () => {
     assert.equal(normalizeDrawerTitle('  酒馆助手   New! '), '酒馆助手');
     assert.equal(normalizeDrawerTitle('Selene 音乐播放器'), 'Selene 音乐播放器');
@@ -44,7 +54,10 @@ test('recognizes native and translated update-all toolbar labels', () => {
     assert.equal(isUpdateAllLabel(' [title]Update   all '), true);
     assert.equal(isUpdateAllLabel('更新全部'), true);
     assert.equal(isUpdateAllLabel('全部更新'), true);
+    assert.equal(isUpdateAllLabel('更新所有'), true);
     assert.equal(isUpdateAllLabel('Update enabled'), false);
+    assert.equal(isUpdateEnabledLabel('Update enabled'), true);
+    assert.equal(isUpdateEnabledLabel('更新已启用项'), true);
     assert.equal(isUpdateAllLabel('Close'), false);
 });
 
