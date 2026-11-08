@@ -138,6 +138,8 @@ import { start } from './runtime.js?v=1.4.0';
 
 强制策略会在当前页面预取并重建支持的本地模块图；静态导入、再导出和字符串动态导入一起换新，外部共享模块保留原 URL，`import.meta.url` 保留原文件定位。循环依赖、计算路径动态导入、Worker、裸别名及特殊导入属性暂不支持；manifest 运行结构变化仍需重建官方生命周期状态。预检在卸载之前执行，不支持时只提示，不自动刷新。`self_managed_modules` 声明仍由扩展作者负责整张图的 URL 一致性。
 
+v1.7.0 起也支持 Vite 生成的无插值、无转义模板字符串路径，以及 `import.meta.resolve` 的 URL 路径解析。若扩展依赖只能在启动时注册的宿主 API，例如 TauriTavern 的托管 ChatSurface，模块能被导入并不代表可以热替换运行实例。
+
 ## Error handling
 
 - 每个生命周期 hook 最多等待 5 秒；

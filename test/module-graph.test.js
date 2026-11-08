@@ -79,11 +79,27 @@ test('handles commented and escaped specifiers without corrupting quote boundari
     graph.dispose();
 });
 
+test('runs Vite-style literal template imports and resolves preload URLs relative to the source module', async () => {
+    const f = fixture({
+        'index.js': 'export const lazy = () => import(`./child.js`);\n'
+            + 'export const preload = (name) => import.meta.resolve ? import.meta.resolve(name) : new URL(name, import.meta.url).href;',
+        'child.js': 'export const value = 42;',
+    });
+    const graph = await prepareModuleGraph(f.options);
+    const module = await import(graph.entryUrl);
+    assert.equal((await module.lazy()).value, 42);
+    assert.equal(module.preload('./child.js'), `${rootUrl}child.js`);
+    assert.equal(module.preload('../../../extensions.js'), 'https://tavern.local/scripts/extensions.js');
+    assert.throws(() => module.preload('bare-package'), TypeError);
+    graph.dispose();
+});
+
 test('rejects cycles, computed imports, unsupported meta and workers before execution', async () => {
     for (const files of [
         { 'index.js': `import './child.js';`, 'child.js': `import './index.js';` },
         { 'index.js': `const path = './child.js'; import(path);` },
-        { 'index.js': `import.meta.resolve('./child.js');` },
+        { 'index.js': 'const file = "child"; import(`./${file}.js`);' },
+        { 'index.js': `import.meta.env;` },
         { 'index.js': `new Worker(new URL('./worker.js', import.meta.url));` },
         { 'index.js': `import 'alias';` },
         { 'index.js': `import data from './data.json' with { type: 'json' };` },

@@ -31,11 +31,12 @@ import {
     stripRestartNavigationToken,
     toInternalId,
     withCacheBuster,
-} from './lib/core.js?v=1.6.0';
-import { getRuntimeSupervisor } from './lib/runtime-supervisor.js?v=1.6.0';
-import { prepareModuleGraph } from './lib/module-graph.js?v=1.6.0';
+} from './lib/core.js?v=1.7.0';
+import { getRuntimeSupervisor } from './lib/runtime-supervisor.js?v=1.7.0';
+import { prepareModuleGraph } from './lib/module-graph.js?v=1.7.0';
+import { isTavernHelperManifest, prepareTavernHelperHandoff, readTavernHelperVersion, usesStartupOnlyChatSurface } from './lib/tavern-helper.js?v=1.7.0';
 
-const PLUGIN_VERSION = '1.6.0';
+const PLUGIN_VERSION = '1.7.0';
 const MODULE_ID = 'extension_hot_reload';
 const LOG_PREFIX = '[Extension Hot Reload]';
 const ROOT_ID = 'extension-hot-reload-settings';
@@ -229,6 +230,18 @@ function renderSettings() {
     });
     modeRow.append(modeText, select);
     body.append(modeRow, checkboxRow('输出详细日志', 'verboseLogging', '在浏览器控制台记录热更新的每个阶段。'));
+
+    if (Object.hasOwn(extensionsApi.extensionTypes ?? {}, 'third-party/JS-Slash-Runner') || readTavernHelperVersion(globalThis)) {
+        const helperUpdate = document.createElement('button');
+        helperUpdate.type = 'button';
+        helperUpdate.className = 'menu_button';
+        helperUpdate.textContent = '热更新酒馆助手（不刷新）';
+        helperUpdate.title = '检查更新并尝试换新酒馆助手；不能在当前页换新时只提示';
+        helperUpdate.addEventListener('click', () => {
+            void updateOne('JS-Slash-Runner', helperUpdate, { mode: HOT_RELOAD_MODE.FORCE });
+        });
+        body.append(helperUpdate);
+    }
 
     const protocol = document.createElement('p');
     protocol.className = 'ehr-protocol';
@@ -774,6 +787,15 @@ async function prepareFreshGraph(internalId, manifest, token) {
     });
 }
 
+async function waitForTavernHelper(handoff, expectedVersion) {
+    const deadline = Date.now() + 5000;
+    do {
+        if (handoff.isReady(expectedVersion)) return;
+        await new Promise((resolve) => setTimeout(resolve, 50));
+    } while (Date.now() < deadline);
+    throw new Error('未确认新版酒馆助手面板及 API 已启动。');
+}
+
 function promiseWithTimeout(promise, milliseconds, message) {
     let timer;
     const timeout = new Promise((_, reject) => {
@@ -1175,7 +1197,7 @@ async function updateOne(rawId, button = null, options = {}) {
         notify('error', error.message);
         return { status: 'failed', error };
     }
-    if (updating.has(externalId)) {
+    if (updating.has(externalId) || deleting.has(externalId)) {
         return { status: 'busy' };
     }
 
@@ -1185,14 +1207,6 @@ async function updateOne(rawId, button = null, options = {}) {
         if (!options.quiet) notify('warning', message);
         return { status: 'needs-page-reload', message, updateVerified: true, allowAutoRestart, displayName: externalId };
     }
-    const oldManifest = await getManifest(internalId);
-    if (!oldManifest) {
-        const error = new Error(`找不到 ${externalId} 的 manifest。`);
-        notify('error', error.message);
-        return { status: 'failed', error };
-    }
-    runtimeManifests.set(internalId, oldManifest);
-
     updating.add(externalId);
     button?.setAttribute('disabled', 'disabled');
     button?.querySelector('i')?.classList.add('fa-spin');
@@ -1201,18 +1215,28 @@ async function updateOne(rawId, button = null, options = {}) {
     let updateVerified = false;
     let runtimeTouched = false;
     let result = null;
+    let oldManifest = null;
     let newManifest = null;
     let freshGraph = null;
     let graphActivated = false;
+    let helperHandoff = null;
 
     try {
+        oldManifest = await getManifest(internalId);
+        if (!oldManifest) throw new Error(`找不到 ${externalId} 的 manifest。`);
+        runtimeManifests.set(internalId, oldManifest);
         const isGlobal = resolveExtensionType(extensionsApi.extensionTypes, externalId) === 'global';
         const isDisabled = extension_settings.disabledExtensions?.includes(internalId) ?? false;
-        const oldModule = !isDisabled && oldManifest.js
+        const isHelper = isTavernHelperManifest(oldManifest);
+        // The current upstream helper has no cleanup export. Its mounted
+        // application is the old runtime; importing by URL need not recreate it.
+        const helperHasCleanupHook = ['hot_reload', 'unload', 'disable'].some((key) => typeof oldManifest.hooks?.[key] === 'string');
+        const oldModule = !isDisabled && oldManifest.js && (!isHelper || helperHasCleanupHook)
             ? await importExtensionModule(internalId, oldManifest)
             : null;
         const cleanupHook = oldModule ? findCleanupHook(oldManifest, oldModule) : null;
-        const managedAssessment = await assessManagedRuntime(internalId, oldManifest, isDisabled, cleanupHook);
+        const managedAssessment = isHelper ? { eligible: false, reason: 'helper-requires-handoff' }
+            : await assessManagedRuntime(internalId, oldManifest, isDisabled, cleanupHook);
         let policy = classifyScriptReload({
             hasScript: Boolean(oldManifest.js),
             isDisabled,
@@ -1229,33 +1253,40 @@ async function updateOne(rawId, button = null, options = {}) {
             managedAssessment,
         });
         result = await updateRepository(externalId, isGlobal);
+        const token = `${result.shortCommitHash ?? 'updated'}-${Date.now()}`;
         if (result.isUpToDate && !pendingApplications.has(internalId)) {
-            if (!options.quiet) notify('success', `${oldManifest.display_name ?? externalId} 已经是最新版本。`);
-            updateManagerRow(externalId, oldManifest, result.shortCommitHash);
-            return { status: 'up-to-date', result, displayName: oldManifest.display_name ?? externalId };
+            const runningVersion = forceReload && isHelper && !isDisabled ? readTavernHelperVersion(globalThis) : null;
+            if (runningVersion) newManifest = await fetchFreshManifest(internalId, token);
+            if (!newManifest || !isTavernHelperManifest(newManifest) || runningVersion === newManifest.version) {
+                const current = newManifest ?? oldManifest;
+                if (!options.quiet) notify('success', `${current.display_name ?? externalId} 已经是最新版本。`);
+                updateManagerRow(externalId, current, result.shortCommitHash);
+                return { status: 'up-to-date', result, displayName: current.display_name ?? externalId };
+            }
         }
         repositoryUpdated = true;
         pendingApplications.set(internalId, { runtimeTouched: false });
 
-        const token = `${result.shortCommitHash ?? 'updated'}-${Date.now()}`;
         await evictExtensionAssetCaches(internalId);
-        newManifest = await fetchFreshManifest(internalId, token);
+        newManifest ??= await fetchFreshManifest(internalId, token);
         updateVerified = true;
         const manifestStructureChanges = findManifestStructureChanges(oldManifest, newManifest);
-        if (manifestStructureChanges.length > 0) {
+        if (!isDisabled && usesStartupOnlyChatSurface(globalThis.__TAURITAVERN__, oldManifest, newManifest)) {
+            policy = { reloadScript: false, needsPageReload: true, reason: 'startup-only-chat-surface' };
+        } else if (manifestStructureChanges.length > 0 || (isHelper && !isTavernHelperManifest(newManifest))) {
             policy = { reloadScript: false, needsPageReload: true, reason: 'manifest-structure-changed' };
             log('Manifest structure changes require a seamless restart', { externalId, manifestStructureChanges });
         }
-        if (!isDisabled && policy.reloadScript) {
+        if (!isDisabled && policy.reloadScript && !forceReload) {
             try {
                 const inspection = await inspectExtensionEntry(internalId, newManifest, token);
                 const localDependencies = inspection.localDependencies;
-                if (policy.reason === 'managed' && inspection.risks.length > 0 && !forceReload) {
+                if (policy.reason === 'managed' && inspection.risks.length > 0) {
                     policy = { reloadScript: false, needsPageReload: true, reason: 'managed-source-risk' };
                     log('Updated source is not eligible for managed reload', { externalId, risks: inspection.risks });
                 } else if (localDependencies.length > 0) {
-                    if (forceReload || hasSelfManagedModules(newManifest)) {
-                        log('Local modules will be refreshed', { externalId, localDependencies, forceReload });
+                    if (hasSelfManagedModules(newManifest)) {
+                        log('Extension manages its own local modules', { externalId, localDependencies });
                     } else {
                         policy = { reloadScript: false, needsPageReload: true, reason: 'multi-file-module' };
                         log('Local module dependencies require a seamless restart', { externalId, localDependencies });
@@ -1265,6 +1296,10 @@ async function updateOne(rawId, button = null, options = {}) {
                 console.warn(LOG_PREFIX, `Could not inspect module dependencies for ${externalId}:`, inspectionError);
                 policy = { reloadScript: false, needsPageReload: true, reason: 'module-inspection-failed' };
             }
+        }
+        if (forceReload && policy.reloadScript && isHelper && !cleanupHook) {
+            if (isGenerating()) throw new Error('酒馆助手正在参与当前生成，请等生成结束后再重试。');
+            helperHandoff = prepareTavernHelperHandoff({ root: globalThis, supervisor: runtimeSupervisor, owner: internalId });
         }
         // Fetch and parse the entire supported graph before stopping old code.
         // This also covers single-file entries with computed dynamic imports.
@@ -1284,7 +1319,13 @@ async function updateOne(rawId, button = null, options = {}) {
         let scriptReloaded = false;
         let styleReloaded = false;
         if (policy.reloadScript) {
-            if (policy.reason === 'managed') {
+            if (helperHandoff) {
+                if (isGenerating()) throw new Error('当前正在生成消息，请等生成结束后重试热更新酒馆助手。');
+                runtimeTouched = true;
+                helperHandoff.unload();
+                const disposal = await runtimeSupervisor.dispose(internalId);
+                if (!disposal.complete) throw new Error(`酒馆助手资源清理失败：${disposal.failures.join('; ')}`);
+            } else if (policy.reason === 'managed') {
                 runtimeTouched = true;
                 const disposal = await runtimeSupervisor.dispose(internalId);
                 log('Managed runtime disposed', { externalId, disposal });
@@ -1314,6 +1355,7 @@ async function updateOne(rawId, button = null, options = {}) {
                     : await importExtensionModule(internalId, newManifest, token);
                 await invokeManifestHook(newModule, newManifest, 'update', hookContext);
                 await invokeManifestHook(newModule, newManifest, 'activate', hookContext);
+                if (helperHandoff) await waitForTavernHelper(helperHandoff, newManifest.version);
                 runtimeModules.set(internalId, newModule);
                 runtimeGraphs.get(internalId)?.dispose();
                 runtimeGraphs.delete(internalId);
@@ -1337,7 +1379,7 @@ async function updateOne(rawId, button = null, options = {}) {
             await invokeManifestHook(oldModule, oldManifest, 'update', hookContext);
         }
 
-        if (!isDisabled && settings.reloadStyles && (oldManifest.css || newManifest.css)) {
+        if (!isDisabled && policy.reason !== 'startup-only-chat-surface' && settings.reloadStyles && (oldManifest.css || newManifest.css)) {
             try {
                 styleReloaded = await replaceStyles(internalId, oldManifest, newManifest, token);
             } catch (styleError) {
@@ -1357,15 +1399,13 @@ async function updateOne(rawId, button = null, options = {}) {
         let message;
         if (policy.needsPageReload) {
             status = 'needs-page-reload';
-            const reloadReason = policy.reason === 'multi-file-module'
-                ? '检测到本地子模块，为避免浏览器复用旧模块缓存'
-                : policy.reason === 'module-inspection-failed'
-                    ? '无法确认本地子模块是否全部换新'
-                    : policy.reason === 'manifest-structure-changed'
-                        ? 'manifest 运行结构已变化，需要让 SillyTavern 重建扩展状态'
-                        : policy.reason === 'managed-source-risk'
-                            ? '新版脚本包含无法可靠回收的运行时操作'
-                            : '脚本没有清理钩子';
+            const reloadReason = {
+                'startup-only-chat-surface': 'TauriTavern 托管聊天渲染只允许在页面启动时注册，不能在当前页面替换',
+                'multi-file-module': '检测到本地子模块，为避免浏览器复用旧模块缓存',
+                'module-inspection-failed': '无法确认本地子模块是否全部换新',
+                'manifest-structure-changed': 'manifest 运行结构已变化，需要让 SillyTavern 重建扩展状态',
+                'managed-source-risk': '新版脚本包含无法可靠回收的运行时操作',
+            }[policy.reason] ?? '脚本没有清理钩子';
             message = settings.seamlessFallback && allowAutoRestart
                 ? `${newManifest.display_name ?? externalId} 的文件${styleReloaded ? '和样式' : ''}已更新；${reloadReason}，将自动无感重启以安全应用。`
                 : `${newManifest.display_name ?? externalId} 的文件${styleReloaded ? '和样式' : ''}已更新；${reloadReason}。当前页面保持不变，需手动刷新后完整应用。`;

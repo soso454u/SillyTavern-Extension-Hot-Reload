@@ -1,11 +1,11 @@
 {
   "name": "sillytavern-extension-hot-reload",
-  "version": "1.6.0",
+  "version": "1.7.0",
   "private": true,
   "type": "module",
   "scripts": {
     "test": "node --test",
-    "check": "node --check index.js && node --check lib/core.js && node --check lib/runtime-supervisor.js && node --check lib/module-graph.js"
+    "check": "node --check index.js && node --check lib/core.js && node --check lib/runtime-supervisor.js && node --check lib/module-graph.js && node --check lib/tavern-helper.js"
   },
   "engines": {
     "node": ">=18"

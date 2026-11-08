@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import { readFile } from 'node:fs/promises';
 import * as core from '../lib/core.js';
+import * as helper from '../lib/tavern-helper.js';
 
 // Exercise the actual orchestrator with host/network boundaries replaced.
 const source = await readFile(new URL('../index.js', import.meta.url), 'utf8');
@@ -13,10 +14,10 @@ function fixture(overrides = {}) {
     const oldManifest = { js: 'index.js', version: '1' };
     const nextManifest = { ...oldManifest, version: '2' };
     const context = {
-        ...core, structuredClone, LOG_PREFIX: '[test]', console: { error() {}, warn() {} },
+        ...core, ...helper, structuredClone, LOG_PREFIX: '[test]', console: { error() {}, warn() {} },
         settings: { mode: 'force', seamlessFallback: true, reloadStyles: false },
         runtimeManifests: new Map(), runtimeModules: new Map(), runtimeGraphs: new Map(), pendingApplications: new Map(),
-        updating: new Set(), extensionsApi: { extensionTypes: {} }, extension_settings: {},
+        updating: new Set(), deleting: new Set(), extensionsApi: { extensionTypes: {} }, extension_settings: {},
         notify: (...args) => calls.push(['notify', ...args]), log() {},
         getManifest: async () => context.runtimeManifests.get('third-party/Demo') ?? oldManifest,
         importExtensionModule: async (_id, _manifest, token) => {
@@ -24,6 +25,7 @@ function fixture(overrides = {}) {
             return { version: token ? 2 : 1 };
         },
         assessManagedRuntime: async () => ({ eligible: false }),
+        isGenerating: () => false,
         updateRepository: async () => ({ isUpToDate: false, shortCommitHash: 'abc' }),
         evictExtensionAssetCaches: async () => {}, fetchFreshManifest: async () => nextManifest,
         inspectExtensionEntry: async () => ({ risks: [], localDependencies: ['./child.js'] }),
@@ -41,6 +43,63 @@ function fixture(overrides = {}) {
     const update = vm.runInNewContext(`(${updateSource})`, context);
     return { context, calls, update, oldManifest, nextManifest };
 }
+
+const runnerManifest = {
+    version: '4.11.3', display_name: '酒馆助手', js: 'dist/index.js',
+    homePage: 'https://github.com/N0VI028/JS-Slash-Runner',
+    hooks: { activate: 'activateTauriTavernChatSurface' },
+};
+const runnerNext = { ...runnerManifest, version: '4.12.0' };
+
+test('managed ChatSurface leaves the helper untouched even when force mode is requested', async () => {
+    const f = fixture({
+        getManifest: async () => runnerManifest, fetchFreshManifest: async () => runnerNext,
+        __TAURITAVERN__: { api: { chatSurface: { isManagedOwnershipRequired: () => true } } },
+    });
+    const result = await f.update('JS-Slash-Runner');
+    assert.equal(result.status, 'needs-page-reload');
+    assert.equal(core.shouldAutoRestartUpdate(result), false);
+    assert.match(result.message, /托管聊天渲染/);
+    assert.equal(f.calls.some(([name]) => ['import', 'prepare', 'dispose', 'hook'].includes(name)), false);
+});
+
+test('stale helper runtime can apply an already downloaded version and verifies the new mount', async () => {
+    const steps = [];
+    const handoff = { unload: () => steps.push('unmount') };
+    const f = fixture({
+        getManifest: async () => runnerManifest, fetchFreshManifest: async () => runnerNext,
+        TavernHelper: { getTavernHelperVersion: () => runnerManifest.version },
+        updateRepository: async () => ({ isUpToDate: true }),
+        prepareTavernHelperHandoff: () => handoff,
+        prepareFreshGraph: async () => { steps.push('prepare'); return null; },
+        waitForTavernHelper: async (instance, expectedVersion) => {
+            assert.equal(instance, handoff);
+            assert.equal(expectedVersion, runnerNext.version);
+            steps.push('verify');
+        },
+        runtimeSupervisor: { dispose: async () => { steps.push('dispose'); return { complete: true }; } },
+        importExtensionModule: async (_id, _manifest, token) => {
+            assert.ok(token, 'never reimport the old helper');
+            steps.push('import');
+            return {};
+        },
+    });
+    const result = await f.update('JS-Slash-Runner');
+    assert.equal(result.status, 'force-reloaded');
+    assert.deepEqual(steps, ['prepare', 'unmount', 'dispose', 'import', 'verify']);
+});
+
+test('helper generation guard downloads the update without unloading the running panel', async () => {
+    const f = fixture({
+        getManifest: async () => runnerManifest, fetchFreshManifest: async () => runnerNext,
+        isGenerating: () => true,
+    });
+    const result = await f.update('JS-Slash-Runner');
+    assert.equal(core.shouldAutoRestartUpdate(result), false);
+    assert.match(result.message, /生成结束/);
+    assert.equal(f.context.pendingApplications.has('third-party/JS-Slash-Runner'), true);
+    assert.equal(f.calls.some(([name]) => ['prepare', 'dispose'].includes(name)), false);
+});
 
 test('force mode bypasses multi-file fallback, prepares first and cleans tracked resources', async () => {
     const f = fixture();
