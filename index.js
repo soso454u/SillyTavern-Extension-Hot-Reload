@@ -33,17 +33,16 @@ import {
     stripRestartNavigationToken,
     toInternalId,
     withCacheBuster,
-} from './lib/core.js?v=1.8.0';
-import { getRuntimeSupervisor } from './lib/runtime-supervisor.js?v=1.8.0';
-import { prepareModuleGraph } from './lib/module-graph.js?v=1.8.0';
-import { isTavernHelperManifest, prepareTavernHelperHandoff, readTavernHelperVersion, usesStartupOnlyChatSurface } from './lib/tavern-helper.js?v=1.8.0';
+} from './lib/core.js?v=1.8.1';
+import { getRuntimeSupervisor } from './lib/runtime-supervisor.js?v=1.8.1';
+import { prepareModuleGraph } from './lib/module-graph.js?v=1.8.1';
+import { isTavernHelperManifest, prepareTavernHelperHandoff, readTavernHelperVersion, usesStartupOnlyChatSurface } from './lib/tavern-helper.js?v=1.8.1';
 
-const PLUGIN_VERSION = '1.8.0';
+const PLUGIN_VERSION = '1.8.1';
 const MODULE_ID = 'extension_hot_reload';
 const LOG_PREFIX = '[Extension Hot Reload]';
 const ROOT_ID = 'extension-hot-reload-settings';
 const BULK_BUTTON_CLASS = 'extension-hot-reload-all';
-const NATIVE_BULK_HIDDEN_CLASS = 'ehr-native-bulk-hidden';
 const SINGLE_TARGET_ID = 'extension-hot-reload-target';
 const RESTART_OVERLAY_ID = 'extension-hot-reload-restart-overlay';
 const RESTART_STATE_KEY = 'extension-hot-reload:restart-state';
@@ -382,21 +381,12 @@ function decorateManager() {
     document.querySelectorAll(`.${BULK_BUTTON_CLASS}`).forEach((button) => {
         button.classList.toggle('displayNone', !settings?.showBulkButton);
     });
-    const hideNative = settings?.showBulkButton && settings.interceptUpdateButtons;
-    if (!hideNative) {
-        document.querySelectorAll(`.${NATIVE_BULK_HIDDEN_CLASS}`).forEach((button) => button.classList.remove(NATIVE_BULK_HIDDEN_CLASS));
-    }
     if (!settings?.showBulkButton) {
         return;
     }
     for (const toolbar of findManagerToolbars()) {
         if (!toolbar.querySelector(`.${BULK_BUTTON_CLASS}`)) {
             toolbar.prepend(makeBulkButton());
-        }
-        if (hideNative) {
-            toolbar.querySelectorAll('button, .menu_button, [role="button"]').forEach((control) => {
-                if (bulkUpdateScope(control)) control.classList.add(NATIVE_BULK_HIDDEN_CLASS);
-            });
         }
     }
 }
@@ -1659,7 +1649,6 @@ function teardown() {
     document.getElementById(ROOT_ID)?.remove();
     document.getElementById(RESTART_OVERLAY_ID)?.remove();
     document.querySelectorAll(`.${BULK_BUTTON_CLASS}`).forEach((button) => button.remove());
-    document.querySelectorAll(`.${NATIVE_BULK_HIDDEN_CLASS}`).forEach((button) => button.classList.remove(NATIVE_BULK_HIDDEN_CLASS));
     initialized = false;
 }
 

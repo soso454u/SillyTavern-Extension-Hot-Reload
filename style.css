@@ -2,10 +2,6 @@
     color: #ff8a3d;
 }
 
-.ehr-native-bulk-hidden {
-    display: none !important;
-}
-
 .ehr-setting-row small,
 .ehr-mode-row small {
     display: block;
