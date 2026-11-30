@@ -397,3 +397,97 @@ test('resources registered during cleanup prevent a successful disposal assessme
     assert.equal(supervisor.ledgers.get(OWNER).resources.size, 1);
     assert.equal(supervisor.getSnapshot(OWNER).eligible, false);
 });
+
+test('native listener identities stay native across owned duplicates without allocating resource entries', async () => {
+    class Target extends EventTarget {}
+    const supervisor = createRuntimeSupervisor({ EventTarget: Target });
+    const target = new Target();
+    let calls = 0;
+    const handler = function () { assert.equal(this, target); calls++; };
+    const originalTrackWeak = supervisor.trackWeak;
+    supervisor.trackWeak = function (owner, ...args) {
+        assert.ok(owner, 'native listeners must not enter weak-resource tracking');
+        return originalTrackWeak.call(this, owner, ...args);
+    };
+    target.addEventListener('event', handler);
+    supervisor.runWithOwner(OWNER, () => target.addEventListener('event', handler, { once: true }));
+    target.dispatchEvent(new Event('event'));
+    target.dispatchEvent(new Event('event'));
+    assert.equal(calls, 2);
+    assert.equal(supervisor.ledgers.size, 0);
+    await supervisor.dispose(OWNER);
+    target.dispatchEvent(new Event('event'));
+    assert.equal(calls, 3, 'owned duplicate must not acquire cleanup rights to a native listener');
+    target.removeEventListener('event', handler);
+    assert.equal(supervisor.listenerResources.get(target).size, 0);
+    supervisor.runWithOwner(OWNER, () => target.addEventListener('event', handler, { once: true }));
+    target.addEventListener('event', handler); // native duplicate must retain the once wrapper
+    target.dispatchEvent(new Event('event'));
+    target.dispatchEvent(new Event('event'));
+    assert.equal(calls, 4);
+    assertReleased(supervisor, []);
+    assert.equal(supervisor.listenerResources.get(target).size, 0);
+});
+
+test('native once and signal bindings expire before owned re-registration', () => {
+    class Target extends EventTarget {}
+    const supervisor = createRuntimeSupervisor({ EventTarget: Target });
+    const target = new Target();
+    const controller = new AbortController();
+    let calls = 0;
+    const handler = () => calls++;
+    target.addEventListener('once', handler, { once: true });
+    target.addEventListener('signal', handler, { signal: controller.signal });
+    target.dispatchEvent(new Event('once'));
+    controller.abort();
+    assert.equal(supervisor.ledgers.size, 0);
+    assert.equal(supervisor.listenerResources.get(target).size, 0);
+    supervisor.runWithOwner(OWNER, () => {
+        target.addEventListener('once', handler, { once: true });
+        target.addEventListener('signal', handler, { once: true });
+    });
+    target.dispatchEvent(new Event('once'));
+    target.dispatchEvent(new Event('signal'));
+    assert.equal(calls, 3);
+    assertReleased(supervisor, []);
+});
+
+test('stack parsing keeps registered-module precedence and encoded/malformed owner handling', () => {
+    const stack = 'Error\n at native (https://tavern/scripts/core.js:1:2)\n'
+        + ' at direct (https://tavern/scripts/extensions/third-party/Direct/main.js:4:5)\n'
+        + ' at blob (blob:https://tavern/module:7:8)';
+    const modules = new Map([['blob:https://tavern/module', 'third-party/Blob']]);
+    assert.equal(extensionOwnerFromStack(stack, '', modules), 'third-party/Blob');
+    assert.equal(extensionOwnerFromStack(stack, 'third-party/Blob', modules), 'third-party/Direct');
+    assert.equal(extensionOwnerFromStack('Error\n at /scripts/extensions/third-party/%E6%B5%8B%E8%AF%95/a.js:1:2'), 'third-party/测试');
+    assert.equal(extensionOwnerFromStack('Error\n at /scripts/extensions/third-party/bad%zz/a.js:1:2'), 'third-party/bad%zz');
+    assert.equal(extensionOwnerFromStack('Error\n at /scripts/extensions/third-party/Direct/a.js:1:2', 'third-party/Direct'), '');
+});
+
+test('install reuses wrappers and tracked resources rather than patching global APIs twice', () => {
+    const { runtime, supervisor, run } = timerFixture();
+    const timeout = runtime.setTimeout;
+    run(() => runtime.setTimeout(() => {}, 1));
+    const ledger = supervisor.ledgers.get(OWNER);
+    supervisor.install();
+    assert.equal(runtime.setTimeout, timeout);
+    assert.equal(supervisor.ledgers.get(OWNER), ledger);
+    assert.equal(ledger.resources.size, 1);
+});
+
+test('timer native and owned paths preserve additional callback arguments and ownership', () => {
+    const { runtime, supervisor, run, timers } = timerFixture();
+    const received = [];
+    const native = runtime.setTimeout((...args) => received.push(args), 1, 'native', 1);
+    timers.get(native)(); timers.delete(native);
+    assert.equal(supervisor.ledgers.size, 0);
+    const owned = run(() => runtime.setTimeout((...args) => {
+        assert.equal(supervisor.currentOwner, OWNER);
+        received.push(args);
+    }, 1, 'owned', 2));
+    timers.get(owned)(); timers.delete(owned);
+    const interval = run(() => runtime.setInterval((...args) => received.push(args), 1, 'interval', 3));
+    timers.get(interval)(); runtime.clearInterval(interval);
+    assert.deepEqual(received, [['native', 1], ['owned', 2], ['interval', 3]]);
+    assertReleased(supervisor, []);
+});

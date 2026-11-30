@@ -242,3 +242,36 @@ test('failed activation disposes newly registered resources before attempting ol
     assert.deepEqual(steps, ['old-cleanup', 'discard', 'failed-activation', 'partial-dispose', 'rollback']);
     assert.equal(live, 0);
 });
+
+for (const succeeds of [true, false]) test(`deletion ${succeeds ? 'releases owner caches' : 'retains graph for rollback'} without affecting another owner`, async () => {
+    const steps = [];
+    const owner = 'third-party/Demo';
+    const manifest = { js: 'index.js', hooks: { hot_reload: 'cleanup' } };
+    const module = { cleanup() { steps.push('cleanup'); } };
+    const graph = { dispose() { steps.push('revoke'); } };
+    const other = {};
+    const context = {
+        ...core, structuredClone, LOG_PREFIX: '[test]', console: { error() {}, warn() {} },
+        Popup: class { show() { return 1; } }, POPUP_TYPE: { CONFIRM: 1 }, POPUP_RESULT: { AFFIRMATIVE: 1 }, escapeHtml: value => value,
+        deleting: new Set(), updating: new Set(), extension_settings: {}, extensionsApi: { extensionTypes: {} }, settings: { seamlessFallback: false },
+        getManifest: async () => manifest, importExtensionModule: async () => module, assessManagedRuntime: async () => ({ eligible: false }),
+        promiseWithTimeout: async promise => promise,
+        invokeManifestHook: async (_module, _manifest, hook) => { steps.push(hook); },
+        deleteRepository: async () => { if (!succeeds) throw new Error('offline'); },
+        runtimeManifests: new Map([[owner, manifest], ['third-party/Other', other]]),
+        runtimeModules: new Map([[owner, module], ['third-party/Other', other]]),
+        runtimeGraphs: new Map([[owner, graph], ['third-party/Other', other]]),
+        pendingApplications: new Map([[owner, {}], ['third-party/Other', other]]),
+        runtimeSupervisor: { discard: id => steps.push(`discard:${id}`) },
+        removeExtensionStyles() {}, removeManagerRows() {}, saveSettings: async () => {}, loadExtensionSettings: async () => {}, notify() {},
+    };
+    const start = source.indexOf('async function confirmAndDelete(');
+    const fn = vm.runInNewContext(`(${source.slice(start, source.indexOf('\nasync function replaceStyles(', start))})`, context);
+    await fn('Demo');
+    for (const map of [context.runtimeManifests, context.runtimeModules, context.runtimeGraphs, context.pendingApplications]) {
+        assert.equal(map.has(owner), !succeeds);
+        assert.equal(map.get('third-party/Other'), other);
+    }
+    assert.equal(context.deleting.size, 0);
+    assert.deepEqual(steps, succeeds ? ['cleanup', 'revoke', `discard:${owner}`] : ['cleanup', 'activate']);
+});

@@ -33,12 +33,12 @@ import {
     stripRestartNavigationToken,
     toInternalId,
     withCacheBuster,
-} from './lib/core.js?v=1.8.2';
-import { getRuntimeSupervisor } from './lib/runtime-supervisor.js?v=1.8.2';
-import { prepareModuleGraph } from './lib/module-graph.js?v=1.8.2';
-import { isTavernHelperManifest, prepareTavernHelperHandoff, readTavernHelperVersion, usesStartupOnlyChatSurface } from './lib/tavern-helper.js?v=1.8.2';
+} from './lib/core.js?v=1.8.3';
+import { getRuntimeSupervisor } from './lib/runtime-supervisor.js?v=1.8.3';
+import { prepareModuleGraph } from './lib/module-graph.js?v=1.8.3';
+import { isTavernHelperManifest, prepareTavernHelperHandoff, readTavernHelperVersion, usesStartupOnlyChatSurface } from './lib/tavern-helper.js?v=1.8.3';
 
-const PLUGIN_VERSION = '1.8.2';
+const PLUGIN_VERSION = '1.8.3';
 const MODULE_ID = 'extension_hot_reload';
 const LOG_PREFIX = '[Extension Hot Reload]';
 const ROOT_ID = 'extension-hot-reload-settings';
@@ -87,6 +87,16 @@ let initialized = false;
 const runtimeSupervisor = getRuntimeSupervisor({ eventSource, selfUrl: import.meta.url });
 let managerObserver = null;
 let managerUiFrame = null;
+let managerMountObserver = null;
+let managerDiscoveryObserver = null;
+let managerDiscoveryTimer = null;
+let managerSettingsHost = null;
+let managerScopes = new Set();
+let managerAnchors = new Set();
+const managerHostAnchors = new Set();
+let managerFullRefresh = false;
+const managerDirtyBlocks = new Set();
+const managerDirtyScopes = new Set();
 let settings = null;
 let compatibilityReadyListener = null;
 let restoreReadyHandler = null;
@@ -346,10 +356,11 @@ function bulkUpdateScope(control) {
     return '';
 }
 
-function findManagerToolbars() {
-    const toolbars = new Set(document.querySelectorAll('.extensions_info .extensions_toolbar'));
-
-    for (const manager of document.querySelectorAll('.extensions_info')) {
+function findManagerToolbars(root = document) {
+    const toolbars = new Set();
+    const managers = root.matches?.('.extensions_info') ? [root] : root.querySelectorAll('.extensions_info');
+    for (const manager of managers) {
+        for (const toolbar of manager.querySelectorAll('.extensions_toolbar')) toolbars.add(toolbar);
         const popup = manager.closest('.popup, dialog, .dialogue_popup, #dialogue_popup');
         const scope = popup ?? manager;
         const controls = scope.querySelectorAll('button, .menu_button, [role="button"]');
@@ -367,8 +378,9 @@ function findManagerToolbars() {
     return [...toolbars];
 }
 
-function decorateManager() {
-    for (const block of document.querySelectorAll('.extensions_info .extension_block')) {
+function decorateManager(blocks = null, scopes = null) {
+    for (const block of blocks ?? document.querySelectorAll('.extensions_info .extension_block')) {
+        if (!block.isConnected) continue;
         if (!block.dataset.name) continue;
         const pending = pendingApplications.get(toInternalId(block.dataset.name));
         if (!pending) continue;
@@ -378,26 +390,22 @@ function decorateManager() {
             ? '运行时已部分变更，请手动刷新恢复'
             : '文件已更新，点击重试应用到当前页面';
     }
-    document.querySelectorAll(`.${BULK_BUTTON_CLASS}`).forEach((button) => {
-        button.classList.toggle('displayNone', !settings?.showBulkButton);
-    });
-    if (!settings?.showBulkButton) {
-        return;
-    }
-    for (const toolbar of findManagerToolbars()) {
-        if (!toolbar.querySelector(`.${BULK_BUTTON_CLASS}`)) {
-            toolbar.prepend(makeBulkButton());
+    for (const scope of scopes ?? [document]) {
+        if (scope !== document && !scope.isConnected) continue;
+        scope.querySelectorAll(`.${BULK_BUTTON_CLASS}`).forEach((button) => {
+            button.classList.toggle('displayNone', !settings?.showBulkButton);
+        });
+        if (!settings?.showBulkButton) continue;
+        for (const toolbar of findManagerToolbars(scope)) {
+            if (!toolbar.querySelector(`.${BULK_BUTTON_CLASS}`)) toolbar.prepend(makeBulkButton());
         }
     }
 }
 
-function ensureUi() {
-    if (!document.getElementById(ROOT_ID)) {
-        renderSettings();
-    } else {
-        refreshSingleUpdateTargets();
-    }
-    decorateManager();
+function ensureUi(blocks = null, scopes = null) {
+    if (!document.getElementById(ROOT_ID)) renderSettings();
+    else if (blocks === null) refreshSingleUpdateTargets();
+    decorateManager(blocks, scopes);
 }
 
 function findActionButton(event, selector) {
@@ -420,6 +428,11 @@ function findNativeUpdateAllControl(event) {
 }
 
 function captureUpdateClick(event) {
+    if (event.target instanceof Element && event.target.closest('#extensions_details')) {
+        watchForManagerMount(true);
+        managerFullRefresh = true;
+        scheduleEnsureUi();
+    }
     const updateButton = settings?.interceptUpdateButtons
         ? findActionButton(event, '.extensions_info .extension_block .btn_update')
         : null;
@@ -1601,28 +1614,146 @@ function scheduleEnsureUi() {
     if (managerUiFrame !== null) return;
     managerUiFrame = requestAnimationFrame(() => {
         managerUiFrame = null;
-        ensureUi();
+        if (managerFullRefresh) {
+            managerFullRefresh = false;
+            ensureUi();
+        } else {
+            ensureUi(managerDirtyBlocks, managerDirtyScopes);
+        }
+        managerDirtyBlocks.clear();
+        managerDirtyScopes.clear();
     });
 }
 
 function mutationContainsManagerUi(mutation) {
-    if (mutation.type !== 'childList') return false;
-    // During a first-time installation SillyTavern can import this module
-    // before its extension settings host has been mounted. Any later DOM
-    // mutation that makes the host available must get one chance to attach
-    // the drawer, even if the added wrapper is not itself a manager node.
-    if (!document.getElementById(ROOT_ID) && getSettingsHost()) return true;
-    if (mutation.target instanceof Element && mutation.target.matches(MANAGER_UI_SELECTOR)) return true;
-    return [...mutation.addedNodes].some((node) => node instanceof Element
-        && (node.matches(MANAGER_UI_SELECTOR) || node.querySelector(MANAGER_UI_SELECTOR)));
+    if (mutation.type !== 'childList' || !(mutation.target instanceof Element)) return false;
+    const target = mutation.target;
+    if (target.closest(`#${ROOT_ID}, .${BULK_BUTTON_CLASS}`)) return false;
+    // Ignore our own bulk-button insertion, which otherwise schedules a second frame.
+    if (!mutation.removedNodes.length && mutation.addedNodes.length
+        && Array.from(mutation.addedNodes).every((node) => node instanceof Element && node.matches(`.${BULK_BUTTON_CLASS}`))) return false;
+    const manager = target.closest('.extensions_info');
+    if (manager) {
+        const block = target.closest('.extension_block');
+        if (block) managerDirtyBlocks.add(block);
+        else {
+            managerDirtyScopes.add(manager);
+            for (const node of mutation.addedNodes) {
+                if (!(node instanceof Element)) continue;
+                if (node.matches('.extension_block')) managerDirtyBlocks.add(node);
+                for (const block of node.querySelectorAll('.extension_block')) managerDirtyBlocks.add(block);
+            }
+        }
+        return true;
+    }
+    const popup = target.closest('.popup, dialog, .dialogue_popup, #dialogue_popup');
+    if (popup?.querySelector('.extensions_info')) {
+        managerDirtyScopes.add(popup);
+        return true;
+    }
+    return Boolean(managerSettingsHost?.contains(target) && !document.getElementById(ROOT_ID));
+}
+
+function stopManagerDiscovery() {
+    managerDiscoveryObserver?.disconnect();
+    managerDiscoveryObserver = null;
+    if (managerDiscoveryTimer !== null) clearTimeout(managerDiscoveryTimer);
+    managerDiscoveryTimer = null;
+}
+
+function refreshManagerObservation() {
+    const host = getSettingsHost();
+    const managers = document.querySelectorAll('.extensions_info');
+    const scopes = new Set();
+    if (host) scopes.add(host);
+    for (const manager of managers) {
+        scopes.add(manager);
+        const popup = manager.closest('.popup, dialog, .dialogue_popup, #dialogue_popup');
+        if (popup) scopes.add(popup);
+    }
+    const anchors = new Set([document.body]);
+    if (document.documentElement) anchors.add(document.documentElement);
+    if (host) {
+        managerHostAnchors.clear();
+        for (let parent = host.parentElement; parent; parent = parent.parentElement) managerHostAnchors.add(parent);
+    }
+    // Keep the last connected host parents while a dynamic host is temporarily
+    // absent, so a later replacement is detected without a whole-page subtree.
+    for (const parent of managerHostAnchors) {
+        if (parent.isConnected) anchors.add(parent);
+        else managerHostAnchors.delete(parent);
+    }
+    // Unknown/reused popup shells need only shallow mount detection. Do not
+    // subscribe to world-info or other unrelated dialogs' whole subtrees.
+    for (const popup of document.querySelectorAll('.popup, dialog, .dialogue_popup, #dialogue_popup')) {
+        anchors.add(popup);
+        for (const child of popup.children) anchors.add(child);
+        for (const content of popup.querySelectorAll('.popup-body, .popup-content')) anchors.add(content);
+    }
+    for (const scope of scopes) {
+        for (let parent = scope.parentElement; parent; parent = parent.parentElement) anchors.add(parent);
+    }
+    const changed = host !== managerSettingsHost || scopes.size !== managerScopes.size || anchors.size !== managerAnchors.size
+        || [...scopes].some((scope) => !managerScopes.has(scope)) || [...anchors].some((anchor) => !managerAnchors.has(anchor));
+    if (changed) {
+        managerObserver.disconnect();
+        managerMountObserver.disconnect();
+        for (const scope of scopes) managerObserver.observe(scope, { childList: true, subtree: true });
+        for (const anchor of anchors) managerMountObserver.observe(anchor, { childList: true });
+        managerScopes = scopes;
+        managerAnchors = anchors;
+        managerSettingsHost = host;
+        managerFullRefresh = true;
+        scheduleEnsureUi();
+    }
+    return { hasHost: Boolean(host), hasManager: managers.length > 0 };
+}
+
+function mutationChangesManagerMount(mutation) {
+    for (const scope of managerScopes) if (!scope.isConnected) return true;
+    for (const anchor of managerAnchors) if (!anchor.isConnected) return true;
+    for (const node of mutation.addedNodes) {
+        if (!(node instanceof Element)) continue;
+        const selector = `${MANAGER_UI_SELECTOR}, .popup, dialog, .dialogue_popup, #dialogue_popup`;
+        if (node.matches(selector) || node.querySelector(selector)) return true;
+    }
+    return false;
+}
+
+function watchForManagerMount(needsManager = false) {
+    if (managerDiscoveryObserver) return;
+    managerDiscoveryObserver = new MutationObserver((mutations) => {
+        if (!mutations.some(mutationChangesManagerMount)) return;
+        const state = refreshManagerObservation();
+        if (state.hasHost && (!needsManager || state.hasManager)) stopManagerDiscovery();
+    });
+    managerDiscoveryObserver.observe(document.body, { childList: true, subtree: true });
+    // Startup/opening discovery is bounded. Steady-state mounting uses shallow
+    // shell/ancestor anchors and local subtree observation, never chat subtree.
+    managerDiscoveryTimer = setTimeout(stopManagerDiscovery, 4000);
 }
 
 function startObserver() {
     managerObserver?.disconnect();
+    managerMountObserver?.disconnect();
+    stopManagerDiscovery();
+    managerSettingsHost = null;
+    managerScopes.clear();
+    managerAnchors.clear();
+    managerHostAnchors.clear();
     managerObserver = new MutationObserver((mutations) => {
-        if (mutations.some(mutationContainsManagerUi)) scheduleEnsureUi();
+        let relevant = false;
+        for (const mutation of mutations) {
+            if (mutationContainsManagerUi(mutation)) relevant = true;
+        }
+        if (mutations.some(mutationChangesManagerMount)) refreshManagerObservation();
+        if (relevant) scheduleEnsureUi();
     });
-    managerObserver.observe(document.body, { childList: true, subtree: true });
+    managerMountObserver = new MutationObserver((mutations) => {
+        if (mutations.some(mutationChangesManagerMount)) refreshManagerObservation();
+    });
+    const state = refreshManagerObservation();
+    if (!state.hasHost) watchForManagerMount();
     ensureUi();
 }
 
@@ -1648,6 +1779,16 @@ function teardown() {
     }
     managerObserver?.disconnect();
     managerObserver = null;
+    managerMountObserver?.disconnect();
+    managerMountObserver = null;
+    stopManagerDiscovery();
+    managerSettingsHost = null;
+    managerScopes.clear();
+    managerAnchors.clear();
+    managerHostAnchors.clear();
+    managerDirtyBlocks.clear();
+    managerDirtyScopes.clear();
+    managerFullRefresh = false;
     if (managerUiFrame !== null) {
         cancelAnimationFrame(managerUiFrame);
         managerUiFrame = null;

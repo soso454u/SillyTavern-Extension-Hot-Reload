@@ -121,3 +121,32 @@ test('bounds graph size and rejects entry points outside the extension directory
     await assert.rejects(prepareModuleGraph({ ...f.options, maxModules: 1 }), /上限/);
     await assert.rejects(prepareModuleGraph({ ...f.options, entryUrl: 'https://other.local/x.js' }), /目录内/);
 });
+
+test('successive graph replacements and failed preparation release URL ownership without touching the live graph', async () => {
+    const { createRuntimeSupervisor } = await import('../lib/runtime-supervisor.js');
+    const supervisor = createRuntimeSupervisor({});
+    const liveUrls = new Set();
+    let id = 0, previous;
+    const make = (files) => {
+        const f = fixture(files);
+        return {
+            ...f.options,
+            createUrl() { const url = `blob:test-${++id}`; liveUrls.add(url); return url; },
+            onModule(url) { supervisor.registerModuleUrl('third-party/Demo', url); },
+            revokeUrl(url) { liveUrls.delete(url); supervisor.unregisterModuleUrl(url); },
+        };
+    };
+    for (let i = 0; i < 6; i++) {
+        const next = await prepareModuleGraph(make({ 'index.js': "import './child.js';", 'child.js': `export const value = ${i};` }));
+        previous?.dispose();
+        previous = next;
+        assert.equal(liveUrls.size, 2);
+        assert.equal(supervisor.moduleOwners.size, 2);
+    }
+    await assert.rejects(prepareModuleGraph(make({ 'index.js': "import './child.js'; import './missing.js';", 'child.js': 'export {};' })), /missing/);
+    assert.equal(liveUrls.size, 2);
+    assert.equal(supervisor.moduleOwners.size, 2);
+    previous.dispose();
+    assert.equal(liveUrls.size, 0);
+    assert.equal(supervisor.moduleOwners.size, 0);
+});
