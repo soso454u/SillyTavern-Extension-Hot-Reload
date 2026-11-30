@@ -217,3 +217,28 @@ test('defaults existing installs to no-refresh once, then respects the chosen mo
     load();
     assert.equal(extension_settings.test.mode, 'safe');
 });
+
+test('failed activation disposes newly registered resources before attempting old-hook rollback', async () => {
+    const steps = [];
+    let live = 2;
+    const f = fixture({
+        getManifest: async () => ({ js: 'index.js', version: '1', hooks: { hot_reload: 'cleanup' } }),
+        fetchFreshManifest: async () => ({ js: 'index.js', version: '2', hooks: { hot_reload: 'cleanup' } }),
+        importExtensionModule: async () => ({ cleanup: () => { steps.push('old-cleanup'); live = 0; } }),
+        runtimeSupervisor: {
+            getSnapshot: () => ({ activeResources: live }),
+            discard() { steps.push('discard'); },
+            async dispose() { steps.push('partial-dispose'); live = 0; return { complete: true }; },
+        },
+        invokeManifestHook: async (_module, _manifest, _hook, context) => {
+            if (context.reason === 'hot-update-rollback') { steps.push('rollback'); return; }
+            live = 3;
+            steps.push('failed-activation');
+            throw new Error('new activation failed');
+        },
+    });
+    const result = await f.update('Demo');
+    assert.equal(result.status, 'needs-page-reload');
+    assert.deepEqual(steps, ['old-cleanup', 'discard', 'failed-activation', 'partial-dispose', 'rollback']);
+    assert.equal(live, 0);
+});

@@ -33,12 +33,12 @@ import {
     stripRestartNavigationToken,
     toInternalId,
     withCacheBuster,
-} from './lib/core.js?v=1.8.1';
-import { getRuntimeSupervisor } from './lib/runtime-supervisor.js?v=1.8.1';
-import { prepareModuleGraph } from './lib/module-graph.js?v=1.8.1';
-import { isTavernHelperManifest, prepareTavernHelperHandoff, readTavernHelperVersion, usesStartupOnlyChatSurface } from './lib/tavern-helper.js?v=1.8.1';
+} from './lib/core.js?v=1.8.2';
+import { getRuntimeSupervisor } from './lib/runtime-supervisor.js?v=1.8.2';
+import { prepareModuleGraph } from './lib/module-graph.js?v=1.8.2';
+import { isTavernHelperManifest, prepareTavernHelperHandoff, readTavernHelperVersion, usesStartupOnlyChatSurface } from './lib/tavern-helper.js?v=1.8.2';
 
-const PLUGIN_VERSION = '1.8.1';
+const PLUGIN_VERSION = '1.8.2';
 const MODULE_ID = 'extension_hot_reload';
 const LOG_PREFIX = '[Extension Hot Reload]';
 const ROOT_ID = 'extension-hot-reload-settings';
@@ -1421,6 +1421,12 @@ async function updateOne(rawId, button = null, options = {}) {
                 }
                 scriptReloaded = true;
             } catch (error) {
+                // A failed import/activation may already have registered new
+                // resources. Release that partial runtime before rollback.
+                if (runtimeSupervisor.getSnapshot(internalId).activeResources > 0) {
+                    const disposal = await runtimeSupervisor.dispose(internalId);
+                    if (!disposal.complete) console.warn(LOG_PREFIX, 'Partial runtime cleanup failed:', disposal.failures);
+                }
                 if (cleanupHook && oldModule) {
                     try {
                         await invokeManifestHook(oldModule, oldManifest, 'activate', { ...hookContext, reason: 'hot-update-rollback' });
@@ -1654,6 +1660,7 @@ function teardown() {
 
 function initialize() {
     if (initialized) return;
+    runtimeSupervisor.setEnabled?.(true);
     initialized = true;
     loadSettings();
     log('Runtime Supervisor status', runtimeSupervisor.getStatus());
@@ -1680,10 +1687,12 @@ export function onUpdate() {
 
 export function onDisable() {
     teardown();
+    runtimeSupervisor.setEnabled?.(false);
 }
 
-export function onHotUnload() {
+export function onHotUnload(context) {
     teardown();
+    if (context?.reason === 'extension-delete') runtimeSupervisor.setEnabled?.(false);
 }
 
 // Compatibility with SillyTavern versions that load extension modules but do
