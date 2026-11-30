@@ -31,11 +31,14 @@ test('intercepts the native update-all control before its unconditional reload p
     assert.match(entrySource, /document\.addEventListener\('click', captureUpdateClick, true\)/);
 });
 
-test('uses fresh navigation and managed runtime cleanup for deletions', async () => {
+test('uses fresh navigation without global runtime takeover', async () => {
     const entrySource = await readFile(entryUrl, 'utf8');
-
+    const manifest = JSON.parse(await readFile(manifestUrl, 'utf8'));
+    const pkg = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
     assert.doesNotMatch(entrySource, /location\.reload\s*\(/);
     assert.match(entrySource, /location\.replace\(buildRestartNavigationUrl\(/);
-    assert.match(entrySource, /Managed runtime disposed for deletion/);
-    assert.match(entrySource, /await runtimeSupervisor\.dispose\(internalId\)/);
+    assert.doesNotMatch(entrySource, /prepareTavernHelperHandoff|setInterval|getRuntimeSupervisor/);
+    assert.equal(manifest.version, pkg.version);
+    assert.equal(manifest.auto_update, false);
+    assert.equal(manifest.loading_order, 100);
 });

@@ -1,0 +1,142 @@
+{
+  "schema": 1,
+  "name": "sillytavern-extension-hot-reload",
+  "version": "2.0.0",
+  "files": [
+    {
+      "path": "CHANGELOG.md",
+      "size": 16411,
+      "sha256": "e3f7eff37f800fd8cbda696852ef672641ae273b20e461ca83155b796ce5f7cf"
+    },
+    {
+      "path": "HOT_RELOAD_PROTOCOL.md",
+      "size": 3954,
+      "sha256": "e583d0695c4ac4045b7de73222c59c034eede8372dbf80fa922d4698e5953d7e"
+    },
+    {
+      "path": "LICENSE",
+      "size": 1078,
+      "sha256": "ced6e2e9dbd5fe4b6e601f1625e786d045afe38a5b21183c5ab8143effa3932c"
+    },
+    {
+      "path": "README.md",
+      "size": 9206,
+      "sha256": "7184611f2d35d7ac30b9f4948b11123f09a2f068452e0a8b6eb0de7d28515b01"
+    },
+    {
+      "path": "VALIDATION.md",
+      "size": 8942,
+      "sha256": "79f72b34f21ac3296ff982c08e88c543811f54625456337bd18927c3bdd44952"
+    },
+    {
+      "path": "index.js",
+      "size": 77219,
+      "sha256": "46755e0d653442dd61d592296ffd4977034663f118b4a48874ed5d90a98548f9"
+    },
+    {
+      "path": "lib/core.js",
+      "size": 15215,
+      "sha256": "eb72fa309c596d10834a148ebed8eff38379e54b21fc618c34339c9eb39c10f5"
+    },
+    {
+      "path": "lib/module-graph.js",
+      "size": 5026,
+      "sha256": "a37826ce46bd7c37617ad8f701f81d2cf8d05a29a304952853f09ed0a1f18322"
+    },
+    {
+      "path": "lib/package-installer.mjs",
+      "size": 14306,
+      "sha256": "c3451c44a05754da30c5722204907da85776df3147e44c4131b7a24f9e2ad31c"
+    },
+    {
+      "path": "lib/runtime-supervisor.js",
+      "size": 6221,
+      "sha256": "df8c6e86f22ffe23b00a10d706ae0a94804e7ef23fcbf4d72cb02a3273b63575"
+    },
+    {
+      "path": "manifest.json",
+      "size": 488,
+      "sha256": "97d7f4de02486db5ac756884f617fd331227c892389f96f6eca89776984a01b5"
+    },
+    {
+      "path": "package.json",
+      "size": 463,
+      "sha256": "424bc1cbd7d35f39c047923c23d4d7d8ee859178590cad590d68cc2c1b6fa7fe"
+    },
+    {
+      "path": "style.css",
+      "size": 2636,
+      "sha256": "ef779b97fb169d791c9f90df27a68a5aeebe8543d88b6d0ea2bf952afb98457f"
+    },
+    {
+      "path": "test/core.test.js",
+      "size": 10097,
+      "sha256": "53431434811fc0fad49b9e15716314cfb1ad85cc0fa754d8c7f5db15067397c0"
+    },
+    {
+      "path": "test/lifecycle.test.js",
+      "size": 2762,
+      "sha256": "995cf5e429038ded54f1c94c5cc2db51c700ca0cef431225461da63269757a36"
+    },
+    {
+      "path": "test/manager-ui.test.js",
+      "size": 4088,
+      "sha256": "760ec86ba81f6cf7843ff8456fdac3233c25d1d33020ec62c1fd70b1aa58d4ae"
+    },
+    {
+      "path": "test/manifest.test.js",
+      "size": 2331,
+      "sha256": "3e1e6ad7b5c61969966566e8614c6b0eb4bdc806f879be7616461e83d29619e5"
+    },
+    {
+      "path": "test/module-graph.test.js",
+      "size": 6744,
+      "sha256": "f685b5de13ea9d8bab4122d4c8672d1e13cb4f73e3f03320c946ab0cd47e5785"
+    },
+    {
+      "path": "test/package-installer.test.js",
+      "size": 7833,
+      "sha256": "5be46b424308fc083bb71cc560baebd065a28d3ec2103ffd40c84471dd7e3c77"
+    },
+    {
+      "path": "test/runtime-supervisor.test.js",
+      "size": 4964,
+      "sha256": "f216777ebc8d7c59736475b343f3ea4f732c8b9b6594f2ee6aff183ea76a7d7e"
+    },
+    {
+      "path": "test/tavern-helper.test.js",
+      "size": 1116,
+      "sha256": "f6b896e5185469251ddb4cdd91c4db2f2470fc6f55b0618bd6cf73e9f33ce4c9"
+    },
+    {
+      "path": "test/update-flow.test.js",
+      "size": 10220,
+      "sha256": "53b876161cf79940202d02d93d2c4ca4af7c789100dbab0f4e666facb408b749"
+    },
+    {
+      "path": "tools/install.mjs",
+      "size": 1530,
+      "sha256": "9982b80798f5687574c492a0b9286bb8de6fcd64b676e816f683440d59098e5c"
+    },
+    {
+      "path": "tools/package.mjs",
+      "size": 929,
+      "sha256": "dc3f2b2365d13b29c5ed8f509f6fda2bce6f212bcaa44df8738db1cb1cbaa22c"
+    },
+    {
+      "path": "tools/release.mjs",
+      "size": 1225,
+      "sha256": "560d2c5abb7b89d69eafa85861abf76b7bbbcc11f711082ac4d43e7313a3979c"
+    },
+    {
+      "path": "vendor/es-module-lexer.LICENSE",
+      "size": 1095,
+      "sha256": "fecc38b5e10d889686b3862e7ade17e8b3e5c94b24b7256b05a354d8524b3274"
+    },
+    {
+      "path": "vendor/es-module-lexer.js",
+      "size": 20560,
+      "sha256": "11c73b8379b531f2b77ffd89c75ca720ecf7059ab15bdc71da66ee22f3fc9ae7"
+    }
+  ]
+}

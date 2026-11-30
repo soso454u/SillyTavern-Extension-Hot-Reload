@@ -33,12 +33,12 @@ import {
     stripRestartNavigationToken,
     toInternalId,
     withCacheBuster,
-} from './lib/core.js?v=1.8.3';
-import { getRuntimeSupervisor } from './lib/runtime-supervisor.js?v=1.8.3';
-import { prepareModuleGraph } from './lib/module-graph.js?v=1.8.3';
-import { isTavernHelperManifest, prepareTavernHelperHandoff, readTavernHelperVersion, usesStartupOnlyChatSurface } from './lib/tavern-helper.js?v=1.8.3';
+} from './lib/core.js?v=2.0.0';
+import { createRuntimeSupervisor } from './lib/runtime-supervisor.js?v=2.0.0';
+import { prepareModuleGraph } from './lib/module-graph.js?v=2.0.0';
+import { isTavernHelperManifest, readTavernHelperVersion, usesStartupOnlyChatSurface } from './lib/core.js?v=2.0.0';
 
-const PLUGIN_VERSION = '1.8.3';
+const PLUGIN_VERSION = '2.0.0';
 const MODULE_ID = 'extension_hot_reload';
 const LOG_PREFIX = '[Extension Hot Reload]';
 const ROOT_ID = 'extension-hot-reload-settings';
@@ -52,8 +52,6 @@ const RESTART_READY_FALLBACK_TIMEOUT = 6000;
 const LATE_RESTORE_TIMEOUT = 4000;
 const REPOSITORY_REQUEST_TIMEOUT = 120000;
 const ASSET_REQUEST_TIMEOUT = 15000;
-const ASSET_WARMUP_BUDGET = 1250;
-const MANAGER_UI_SELECTOR = '.extensions_info, .extensions_toolbar, #extensions_settings2, #extensions_settings, #extensions_settings_block';
 
 const DEFAULT_SETTINGS = Object.freeze({
     interceptUpdateButtons: true,
@@ -61,7 +59,6 @@ const DEFAULT_SETTINGS = Object.freeze({
     showBulkButton: true,
     reloadStyles: true,
     seamlessFallback: true,
-    managedReload: true,
     mode: HOT_RELOAD_MODE.FORCE,
     modePreferenceVersion: 1,
     verboseLogging: false,
@@ -69,34 +66,32 @@ const DEFAULT_SETTINGS = Object.freeze({
 
 const { extension_settings, loadExtensionSettings } = extensionsApi;
 
-// Preserve live namespaces and lazy-import URLs when this updater updates itself.
-const RUNTIME_STATE_SYMBOL = Symbol.for('sillytavern.extension-hot-reload.live-modules');
-const runtimeState = globalThis[RUNTIME_STATE_SYMBOL] ??= {
-    manifests: new Map(), modules: new Map(), graphs: new Map(), pending: new Map(),
+// These are CURRENT running extensions, not completed tasks. Their namespace
+// and lazy Blob URLs must survive disabling/re-enabling the updater itself.
+// Replacing/deleting a target drops its previous namespace and graph.
+const LIVE_STATE_SYMBOL = Symbol.for('sillytavern.extension-hot-reload.active-modules-v2');
+const liveState = globalThis[LIVE_STATE_SYMBOL] ??= {
+    manifests: new Map(), modules: new Map(), graphs: new Map(), pending: new Map(), counts: new Map(),
 };
-const runtimeManifests = runtimeState.manifests;
-const runtimeModules = runtimeState.modules;
-const runtimeGraphs = runtimeState.graphs;
-const pendingApplications = runtimeState.pending;
+const runtimeManifests = liveState.manifests;
+const runtimeModules = liveState.modules;
+const runtimeGraphs = liveState.graphs;
+const pendingApplications = liveState.pending;
+const reloadCounts = liveState.counts;
+const MAX_HOT_RELOADS = 3; // ESM registry entries cannot be freed without navigation.
+const SELF_ID = decodeURIComponent(new URL('.', import.meta.url).pathname).match(/extensions\/(third-party\/[^/]+)\//)?.[1];
+const INSTANCE_SYMBOL = Symbol.for('sillytavern.extension-hot-reload.instance-v2');
 /** @type {Set<string>} */
 const updating = new Set();
 /** @type {Set<string>} */
 const deleting = new Set();
 
 let initialized = false;
-const runtimeSupervisor = getRuntimeSupervisor({ eventSource, selfUrl: import.meta.url });
-let managerObserver = null;
+let disposed = false;
+const runtimeSupervisor = createRuntimeSupervisor();
+let managerTask = null;
 let managerUiFrame = null;
-let managerMountObserver = null;
-let managerDiscoveryObserver = null;
-let managerDiscoveryTimer = null;
-let managerSettingsHost = null;
-let managerScopes = new Set();
-let managerAnchors = new Set();
-const managerHostAnchors = new Set();
-let managerFullRefresh = false;
-const managerDirtyBlocks = new Set();
-const managerDirtyScopes = new Set();
+let managerFrameResource = null;
 let settings = null;
 let compatibilityReadyListener = null;
 let restoreReadyHandler = null;
@@ -106,8 +101,21 @@ let lateRestoreFrame = null;
 let lateRestoreTimer = null;
 let restoreInteractionHandler = null;
 let generationResumeHandler = null;
+let restoreTask = null;
+let restoreStartupFrame = null;
 let restartPending = false;
 let bulkUpdating = false;
+
+async function runAction(label, callback) {
+    try { return await runtimeSupervisor.run(label, callback); }
+    catch (error) {
+        const cancelled = error?.name === 'AbortError';
+        notify(cancelled ? 'info' : 'error', cancelled
+            ? '操作已停止。已发送到服务器的更新可能仍在完成，请重新检查版本。'
+            : `操作失败：${error?.message ?? error}`);
+        return { status: cancelled ? 'cancelled' : 'failed', updateVerified: false };
+    }
+}
 
 function log(...args) {
     if (settings?.verboseLogging) {
@@ -127,7 +135,7 @@ function notify(type, message, title = '扩展热更新') {
 function loadSettings() {
     const saved = extension_settings[MODULE_ID];
     settings = Object.assign({}, DEFAULT_SETTINGS, saved && typeof saved === 'object' ? saved : {});
-    if (saved?.modePreferenceVersion !== DEFAULT_SETTINGS.modePreferenceVersion || !Object.values(HOT_RELOAD_MODE).includes(settings.mode)) {
+    if (!Object.values(HOT_RELOAD_MODE).includes(settings.mode)) {
         settings.mode = DEFAULT_SETTINGS.mode;
     }
     settings.modePreferenceVersion = DEFAULT_SETTINGS.modePreferenceVersion;
@@ -139,7 +147,7 @@ function persistSettings() {
     saveSettingsDebounced();
 }
 
-async function getManifest(internalId) {
+async function getManifest(internalId, task) {
     const cached = runtimeManifests.get(internalId);
     if (cached) return cached;
 
@@ -153,10 +161,11 @@ async function getManifest(internalId) {
     // fetch the same manifest directly instead of making the whole static
     // import fail before the settings drawer can render.
     try {
-        const manifest = await fetchFreshManifest(internalId, `compat-${Date.now()}`);
+        const manifest = await fetchFreshManifest(internalId, `compat-${Date.now()}`, task);
         runtimeManifests.set(internalId, manifest);
         return manifest;
     } catch (error) {
+        if (error?.name === 'AbortError') throw error;
         console.warn(LOG_PREFIX, `Could not resolve manifest for ${internalId}:`, error);
         return null;
     }
@@ -278,7 +287,7 @@ function renderSettings() {
 
     const intro = document.createElement('div');
     intro.className = 'ehr-notice';
-    intro.textContent = '更新默认不刷新。能直接生效的插件会立即换新，其他插件会提示稍后手动刷新。';
+    intro.textContent = '默认空闲，点击才运行。扩展提供清理钩子时安全热载入，其余更新文件后手动刷新。';
 
     body.append(
         intro,
@@ -286,7 +295,6 @@ function renderSettings() {
         checkboxRow('接管扩展删除按钮', 'interceptDeleteButtons', '删除后立即卸载；不兼容脚本自动无感重启。'),
         checkboxRow('显示“更新全部（不刷新）”', 'showBulkButton', '在扩展管理器里一次检查所有第三方插件。'),
         checkboxRow('立即替换样式文件', 'reloadStyles', 'CSS 可安全热替换，通常无需刷新页面。'),
-        checkboxRow('自动托管式热载入', 'managedReload', '追踪可逆的事件、计时器、Observer 和 DOM；发现不可逆风险时不会强行热载入。'),
         checkboxRow('兼容模式允许自动重启', 'seamlessFallback', '需要重启时保存输入和聊天位置，回来后恢复。'),
     );
 
@@ -318,6 +326,20 @@ function renderSettings() {
     version.className = 'ehr-version';
     version.textContent = `v${PLUGIN_VERSION}`;
     footer.append(version);
+    const cancel = document.createElement('button');
+    cancel.type = 'button';
+    cancel.className = 'menu_button';
+    cancel.textContent = '取消当前任务';
+    cancel.addEventListener('click', () => runtimeSupervisor.cancelAll('用户取消操作；服务器已接收的更新可能仍会完成'));
+    const diagnose = document.createElement('button');
+    diagnose.type = 'button';
+    diagnose.className = 'menu_button';
+    diagnose.textContent = '查看任务诊断';
+    diagnose.addEventListener('click', () => {
+        const status = getDiagnostics();
+        notify('info', `${status.state}；任务 ${status.tasks}，临时资源 ${status.resources}，当前热载入模块 ${status.liveModules}，待刷新 ${status.pending}。`);
+    });
+    footer.prepend(diagnose, cancel);
     body.append(protocol, footer);
 
     root.append(header, body);
@@ -428,10 +450,16 @@ function findNativeUpdateAllControl(event) {
 }
 
 function captureUpdateClick(event) {
-    if (event.target instanceof Element && event.target.closest('#extensions_details')) {
-        watchForManagerMount(true);
-        managerFullRefresh = true;
-        scheduleEnsureUi();
+    if (event.target instanceof Element) {
+        if (event.target.closest('#extensions_details')) startObserver();
+        if (event.target.closest(`#${ROOT_ID} > .inline-drawer-header`)) {
+            if (event.target.closest('.inline-drawer-header').querySelector('.up')) {
+                runtimeSupervisor.cancelAll('功能界面已关闭');
+            } else refreshSingleUpdateTargets();
+        }
+        if (event.target.closest('#extensions_settings, #extensions_settings2, #extensions_settings_block')) {
+            if (!document.getElementById(ROOT_ID)) renderSettings();
+        }
     }
     const updateButton = settings?.interceptUpdateButtons
         ? findActionButton(event, '.extensions_info .extension_block .btn_update')
@@ -443,7 +471,13 @@ function captureUpdateClick(event) {
         ? findActionButton(event, '.extensions_info .extension_block .btn_delete')
         : null;
     const button = updateButton ?? updateAllButton ?? deleteButton;
-    if (!button || button.classList.contains('displayNone')) return;
+    if (!button || button.disabled || button.classList.contains('displayNone')) return;
+    // Let the host delete this updater. Calling our own cleanup inside the
+    // deletion task would cancel the task that is about to delete the files.
+    if (deleteButton) {
+        const id = button.dataset.name ?? button.closest('.extension_block')?.dataset.name;
+        if (id && toInternalId(id) === SELF_ID) return;
+    }
 
     event.preventDefault();
     event.stopPropagation();
@@ -453,14 +487,14 @@ function captureUpdateClick(event) {
         return;
     }
     if (updateButton) {
-        void updateOne(button.dataset.name, button).then((result) => {
+        void updateOne(button.dataset.name ?? button.closest('.extension_block')?.dataset.name, button).then((result) => {
             if (shouldAutoRestartUpdate(result) && settings.seamlessFallback) {
                 return requestSeamlessRestart([result.displayName ?? button.dataset.name]);
             }
         });
         return;
     }
-    void confirmAndDelete(button.dataset.name, button);
+    void confirmAndDelete(button.dataset.name ?? button.closest('.extension_block')?.dataset.name, button);
 }
 
 function findVisibleChatAnchor(chat) {
@@ -644,6 +678,8 @@ function restoreLateMountedUi(state) {
         completed = true;
         const fullyRestored = pendingDetails.size === 0 && pendingDrawers.length === 0 && pendingScrolls.length === 0;
         clearLateRestoreWatchers();
+        restoreTask?.close();
+        restoreTask = null;
         sessionStorage.removeItem(RESTART_STATE_KEY);
         const names = Array.isArray(state.updatedExtensions) ? state.updatedExtensions.join('、') : '';
         const actionText = state.action === 'delete' ? '已删除' : '已更新';
@@ -734,6 +770,16 @@ function scheduleRestartStateRestore() {
     clearRestartNavigationToken();
     if (!state) return;
 
+    restoreTask = runtimeSupervisor.start('restart-restore');
+    restoreTask.track('restore-resources', () => {
+        clearLateRestoreWatchers();
+        if (restoreReadyHandler) eventSource.removeListener(event_types.APP_READY, restoreReadyHandler);
+        restoreReadyHandler = null;
+        if (restoreFallbackTimer !== null) clearTimeout(restoreFallbackTimer);
+        restoreFallbackTimer = null;
+        if (restoreStartupFrame !== null) cancelAnimationFrame(restoreStartupFrame);
+        restoreStartupFrame = null;
+    });
     let started = false;
     const start = () => {
         if (started) return;
@@ -746,13 +792,13 @@ function scheduleRestartStateRestore() {
             clearTimeout(restoreFallbackTimer);
             restoreFallbackTimer = null;
         }
-        requestAnimationFrame(() => beginRestartStateRestore(state));
+        restoreStartupFrame = requestAnimationFrame(() => { restoreStartupFrame = null; beginRestartStateRestore(state); });
     };
 
     // TauriTavern deliberately activates third-party extensions after
     // APP_READY. Waiting for the event again would always hit the fallback.
     if (globalThis.__TAURITAVERN__) {
-        requestAnimationFrame(start);
+        restoreStartupFrame = requestAnimationFrame(start);
         return;
     }
 
@@ -779,61 +825,63 @@ function showRestartOverlay(updatedExtensions, action = 'update') {
     document.body.append(overlay);
 }
 
-async function performSeamlessRestart(updatedExtensions, action = 'update') {
-    if (restartPending) return;
-    restartPending = true;
-    try {
-        const state = captureRestartState(updatedExtensions, action);
-        sessionStorage.setItem(RESTART_STATE_KEY, JSON.stringify(state));
-    } catch (error) {
-        console.warn(LOG_PREFIX, 'Could not save seamless restart state:', error);
-        notify('warning', '无法保存完整界面状态，但仍会自动重新载入扩展。');
-    }
-    showRestartOverlay(updatedExtensions, action);
-    await new Promise((resolve) => setTimeout(resolve, 40));
-    const token = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
-    location.replace(buildRestartNavigationUrl(location.href, token));
-}
-
 async function requestSeamlessRestart(updatedExtensions, action = 'update') {
     if (action === 'update' && settings.mode === HOT_RELOAD_MODE.FORCE) return;
     if (!settings.seamlessFallback || restartPending) return;
-    if (!isGenerating()) {
-        await performSeamlessRestart(updatedExtensions, action);
-        return;
-    }
-
     restartPending = true;
-    notify('info', `检测到正在生成消息；扩展已${action === 'delete' ? '删除' : '更新'}，将在生成结束后自动无感重启。`);
-    const resume = () => {
+    const task = runtimeSupervisor.start('restart');
+    let resume;
+    task.track('restart-resources', () => {
+        if (resume) {
+            eventSource.removeListener(event_types.GENERATION_ENDED, resume);
+            eventSource.removeListener(event_types.GENERATION_STOPPED, resume);
+        }
+        generationResumeHandler = null;
+        restartPending = false;
+        document.getElementById(RESTART_OVERLAY_ID)?.remove();
+    });
+    const perform = async () => {
+        try {
+            task.check();
+            const state = captureRestartState(updatedExtensions, action);
+            sessionStorage.setItem(RESTART_STATE_KEY, JSON.stringify(state));
+            showRestartOverlay(updatedExtensions, action);
+            await task.race(new Promise(resolve => task.timeout(resolve, 40)), 5000, 'Restart timed out.');
+            task.check();
+            location.replace(buildRestartNavigationUrl(location.href, `${Date.now()}-${Math.random().toString(36).slice(2)}`));
+        } catch (error) {
+            if (error?.name !== 'AbortError') notify('error', `无法安全重启，请手动刷新：${error.message}`);
+        } finally { task.close(); }
+    };
+    if (!isGenerating()) { await perform(); return; }
+    notify('info', '文件操作已完成；生成结束后将恢复现场并重启。可在扩展热更新中取消。');
+    resume = () => {
         eventSource.removeListener(event_types.GENERATION_ENDED, resume);
         eventSource.removeListener(event_types.GENERATION_STOPPED, resume);
         generationResumeHandler = null;
-        restartPending = false;
-        if (action !== 'update' || settings.mode !== HOT_RELOAD_MODE.FORCE) {
-            void performSeamlessRestart(updatedExtensions, action);
-        }
+        void perform();
     };
     generationResumeHandler = resume;
     eventSource.once(event_types.GENERATION_ENDED, resume);
     eventSource.once(event_types.GENERATION_STOPPED, resume);
 }
 
-async function importExtensionModule(internalId, manifest, token = '') {
+async function importExtensionModule(internalId, manifest, token = '', task) {
+    task.check();
     if (!token && runtimeModules.has(internalId)) return runtimeModules.get(internalId);
     if (!manifest?.js) {
         return null;
     }
     const baseUrl = buildAssetUrl(internalId, manifest.js);
     const url = token ? withCacheBuster(baseUrl, token) : baseUrl;
-    return promiseWithTimeout(import(url), ASSET_REQUEST_TIMEOUT, 'Extension module import timed out.');
+    return task.race(import(url), ASSET_REQUEST_TIMEOUT, 'Extension module import timed out.');
 }
 
-async function prepareFreshGraph(internalId, manifest, token) {
+async function prepareFreshGraph(internalId, manifest, token, task) {
     // Check blob-module CSP support before touching the running extension.
     const probeUrl = URL.createObjectURL(new Blob(['export {};'], { type: 'text/javascript' }));
     try {
-        await promiseWithTimeout(import(probeUrl), ASSET_REQUEST_TIMEOUT, 'Blob 模块能力检测超时。');
+        await task.race(import(probeUrl), ASSET_REQUEST_TIMEOUT, 'Blob 模块能力检测超时。');
     } finally {
         URL.revokeObjectURL(probeUrl);
     }
@@ -842,71 +890,35 @@ async function prepareFreshGraph(internalId, manifest, token) {
         entryUrl: new URL(buildAssetUrl(internalId, manifest.js), location.origin),
         rootUrl,
         token,
-        onModule: (url) => runtimeSupervisor.registerModuleUrl?.(internalId, url),
-        revokeUrl: (url) => {
-            runtimeSupervisor.unregisterModuleUrl?.(url);
-            URL.revokeObjectURL(url);
-        },
-        fetchSource: async (url) => {
-            const response = await fetch(url, {
-                cache: 'no-store', credentials: 'same-origin', signal: timeoutSignal(ASSET_REQUEST_TIMEOUT),
-            });
+        fetchSource: async (url) => task.fetch(url, { cache: 'no-store', credentials: 'same-origin' }, async response => {
             if (!response.ok) throw new Error(`无法加载新版模块 (${response.status})：${url}`);
             return response.text();
-        },
+        }),
     });
 }
 
-async function waitForTavernHelper(handoff, expectedVersion) {
-    const deadline = Date.now() + 5000;
-    do {
-        if (handoff.isReady(expectedVersion)) return;
-        await new Promise((resolve) => setTimeout(resolve, 50));
-    } while (Date.now() < deadline);
-    throw new Error('未确认新版酒馆助手面板及 API 已启动。');
+function promiseWithTimeout(promise, milliseconds, message, task) {
+    return task.race(promise, milliseconds, message);
 }
 
-function promiseWithTimeout(promise, milliseconds, message) {
-    let timer;
-    const timeout = new Promise((_, reject) => {
-        timer = setTimeout(() => reject(new Error(message)), milliseconds);
-    });
-    return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
-}
-
-async function invokeManifestHook(moduleNamespace, manifest, hookName, context) {
+async function invokeManifestHook(moduleNamespace, manifest, hookName, context, task) {
+    task.check();
     const exportName = manifest?.hooks?.[hookName];
     const fn = typeof exportName === 'string' ? moduleNamespace?.[exportName] : undefined;
     if (typeof fn !== 'function') {
         return false;
     }
-    await promiseWithTimeout(Promise.resolve(fn(context)), 5000, `${hookName} hook timed out.`);
+    await promiseWithTimeout(Promise.resolve(fn(context)), 5000, `${hookName} hook timed out.`, task);
     return true;
 }
 
-function timeoutSignal(milliseconds) {
-    if (typeof AbortSignal.timeout === 'function') {
-        return AbortSignal.timeout(milliseconds);
-    }
-    const controller = new AbortController();
-    setTimeout(() => controller.abort(), milliseconds);
-    return controller.signal;
-}
-
-async function fetchFreshManifest(internalId, token) {
-    const url = withCacheBuster(buildAssetUrl(internalId, 'manifest.json'), token);
-    const response = await fetch(url, {
-        cache: 'no-store',
-        signal: timeoutSignal(ASSET_REQUEST_TIMEOUT),
+async function fetchFreshManifest(internalId, token, task) {
+    return task.fetch(withCacheBuster(buildAssetUrl(internalId, 'manifest.json'), token), { cache: 'no-store' }, async response => {
+        if (!response.ok) throw new Error(`Could not load the updated manifest (${response.status}).`);
+        const manifest = await response.json();
+        if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) throw new Error('The updated manifest is invalid.');
+        return manifest;
     });
-    if (!response.ok) {
-        throw new Error(`Could not load the updated manifest (${response.status}).`);
-    }
-    const manifest = await response.json();
-    if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) {
-        throw new Error('The updated manifest is invalid.');
-    }
-    return manifest;
 }
 
 async function evictExtensionAssetCaches(internalId) {
@@ -933,24 +945,19 @@ async function evictExtensionAssetCaches(internalId) {
     return deleted;
 }
 
-async function fetchExtensionEntrySource(internalId, manifest, token = '') {
+async function fetchExtensionEntrySource(internalId, manifest, token = '', task) {
     if (!manifest?.js) return { entryUrl: null, source: '' };
     const baseUrl = buildAssetUrl(internalId, manifest.js);
     const entryUrl = new URL(token ? withCacheBuster(baseUrl, token) : baseUrl, location.origin);
     const manifestUrl = new URL(buildAssetUrl(internalId, 'manifest.json'), location.origin);
-    const response = await fetch(entryUrl, {
-        cache: 'no-store',
-        credentials: 'same-origin',
-        signal: timeoutSignal(ASSET_REQUEST_TIMEOUT),
+    return task.fetch(entryUrl, { cache: 'no-store', credentials: 'same-origin' }, async response => {
+        if (!response.ok) throw new Error(`Could not inspect extension entry (${response.status}).`);
+        return { entryUrl, manifestUrl, source: await response.text() };
     });
-    if (!response.ok) {
-        throw new Error(`Could not inspect extension entry (${response.status}).`);
-    }
-    return { entryUrl, manifestUrl, source: await response.text() };
 }
 
-async function inspectExtensionEntry(internalId, manifest, token = '') {
-    const inspection = await fetchExtensionEntrySource(internalId, manifest, token);
+async function inspectExtensionEntry(internalId, manifest, token = '', task) {
+    const inspection = await fetchExtensionEntrySource(internalId, manifest, token, task);
     if (!inspection.entryUrl) return { source: '', localDependencies: [], risks: [] };
     return {
         source: inspection.source,
@@ -963,83 +970,29 @@ async function inspectExtensionEntry(internalId, manifest, token = '') {
     };
 }
 
-async function assessManagedRuntime(internalId, manifest, isDisabled, cleanupHook) {
-    const snapshot = runtimeSupervisor?.getSnapshot(internalId) ?? null;
-    const assessment = {
-        eligible: false,
-        snapshot,
-        risks: [],
-        reason: 'not-requested',
-    };
-    if (!settings.managedReload || isDisabled || !manifest?.js || cleanupHook) return assessment;
-    if (!snapshot?.eligible) {
-        assessment.reason = !snapshot?.coverageComplete
-            ? 'tracker-started-too-late'
-            : snapshot?.opaqueReasons?.length ? 'opaque-runtime-effects' : 'runtime-ledger-incomplete';
-        return assessment;
-    }
-    try {
-        const inspection = await inspectExtensionEntry(internalId, manifest, `managed-audit-${Date.now()}`);
-        assessment.risks = inspection.risks;
-        assessment.eligible = inspection.risks.length === 0;
-        assessment.reason = assessment.eligible ? 'managed-runtime' : 'source-risk-detected';
-    } catch (error) {
-        assessment.reason = 'source-audit-failed';
-        assessment.error = error;
-    }
-    return assessment;
-}
-
-async function warmExtensionAssets(internalId, manifest) {
-    const files = [manifest?.js, manifest?.css].filter((file, index, list) => file && list.indexOf(file) === index);
-    if (files.length === 0) return;
-    const controller = new AbortController();
-    let budgetTimer;
-    const warmup = Promise.allSettled(files.map(async (file) => {
-        const response = await fetch(buildAssetUrl(internalId, file), {
-            cache: 'reload',
-            credentials: 'same-origin',
-            signal: controller.signal,
-        });
-        if (!response.ok) throw new Error(`Could not warm ${file} (${response.status}).`);
-        await response.arrayBuffer();
-    }));
-    const budget = new Promise((resolve) => {
-        budgetTimer = setTimeout(() => {
-            controller.abort();
-            resolve('budget-exhausted');
-        }, ASSET_WARMUP_BUDGET);
-    });
-    const outcome = await Promise.race([warmup.then(() => 'complete'), budget]);
-    if (outcome === 'complete') clearTimeout(budgetTimer);
-    log('Extension asset warmup finished', { internalId, outcome });
-}
-
-async function updateRepository(externalId, isGlobal) {
-    const response = await fetch('/api/extensions/update', {
-        method: 'POST',
-        headers: getRequestHeaders(),
+async function updateRepository(externalId, isGlobal, task) {
+    return task.fetch('/api/extensions/update', {
+        method: 'POST', headers: getRequestHeaders(),
         body: JSON.stringify({ extensionName: externalId, global: isGlobal }),
-        signal: timeoutSignal(REPOSITORY_REQUEST_TIMEOUT),
-    });
-    if (!response.ok) {
-        const message = await response.text();
-        throw new Error(message || `Extension update failed (${response.status}).`);
-    }
-    return normalizeRepositoryUpdateResult(await response.json());
+    }, async response => {
+        if (!response.ok) {
+            const message = await response.text();
+            const hint = toInternalId(externalId) === SELF_ID
+                ? '如果终端报告无有效 Git HEAD 或 ZIP 安装，请使用本插件 tools/install.mjs 同目录覆盖安装。'
+                : '如果目标扩展无有效 Git HEAD，请使用该扩展自己的安装/恢复方式；本插件覆盖工具仅适用于更新器自身。';
+            throw new Error(`${message || `Extension update failed (${response.status}).`} ${hint} 网络失败请单独检查连接。`);
+        }
+        return normalizeRepositoryUpdateResult(await response.json());
+    }, REPOSITORY_REQUEST_TIMEOUT);
 }
 
-async function deleteRepository(externalId, isGlobal) {
-    const response = await fetch('/api/extensions/delete', {
-        method: 'POST',
-        headers: getRequestHeaders(),
+async function deleteRepository(externalId, isGlobal, task) {
+    return task.fetch('/api/extensions/delete', {
+        method: 'POST', headers: getRequestHeaders(),
         body: JSON.stringify({ extensionName: externalId, global: isGlobal }),
-        signal: timeoutSignal(REPOSITORY_REQUEST_TIMEOUT),
-    });
-    if (!response.ok) {
-        const message = await response.text();
-        throw new Error(message || `Extension deletion failed (${response.status}).`);
-    }
+    }, async response => {
+        if (!response.ok) throw new Error(await response.text() || `Extension deletion failed (${response.status}).`);
+    }, REPOSITORY_REQUEST_TIMEOUT);
 }
 
 function removeExtensionStyles(internalId, manifest) {
@@ -1056,7 +1009,15 @@ function removeManagerRows(externalId) {
     });
 }
 
-async function confirmAndDelete(rawId, button) {
+async function confirmAndDelete(rawId, button, task) {
+    if (!task) return runAction('delete', async scope => {
+        const id = normalizeExternalId(rawId);
+        if (deleting.has(id) || updating.has(id)) return { status: 'busy' };
+        deleting.add(id);
+        button?.setAttribute('disabled', 'disabled');
+        try { return await confirmAndDelete(rawId, button, scope); }
+        finally { deleting.delete(id); button?.removeAttribute('disabled'); }
+    });
     let externalId;
     try {
         externalId = normalizeExternalId(rawId);
@@ -1064,10 +1025,10 @@ async function confirmAndDelete(rawId, button) {
         notify('error', error.message);
         return;
     }
-    if (deleting.has(externalId) || updating.has(externalId)) return;
+    if (updating.has(externalId)) return;
 
     const internalId = toInternalId(externalId);
-    const manifest = await getManifest(internalId);
+    const manifest = await getManifest(internalId, task);
     if (!manifest) {
         notify('error', `找不到 ${externalId} 的 manifest。`);
         return;
@@ -1079,7 +1040,13 @@ async function confirmAndDelete(rawId, button) {
         ? [{ id: 'extension_delete_cleanup', label: '同时清理扩展保存的数据', defaultState: false }]
         : null;
     const popup = new Popup(`确定要删除 ${escapeHtml(displayName)} 吗？`, POPUP_TYPE.CONFIRM, '', { customInputs });
-    const confirmation = await popup.show();
+    const popupResource = task.track('confirmation-popup', () => {
+        const closing = popup.complete?.(POPUP_RESULT.CANCELLED ?? 0);
+        closing?.catch?.(error => console.warn(LOG_PREFIX, 'Could not close confirmation popup:', String(error?.message ?? error)));
+    });
+    const confirmation = await task.race(popup.show(), 300000, '删除确认已超时。');
+    popupResource.release();
+    task.check();
     if (confirmation !== POPUP_RESULT.AFFIRMATIVE) return;
 
     const shouldClean = hasCleanHook && Boolean(popup.inputResults?.get('extension_delete_cleanup'));
@@ -1087,17 +1054,16 @@ async function confirmAndDelete(rawId, button) {
     const isGlobal = resolveExtensionType(extensionsApi.extensionTypes, externalId) === 'global';
     let oldModule = null;
     const hasDeleteHook = typeof manifest?.hooks?.delete === 'string' && manifest.hooks.delete.length > 0;
-    const needsHookModule = !isDisabled || hasDeleteHook || (shouldClean && hasCleanHook);
+    const needsHookModule = !isDisabled && (hasDeleteHook || shouldClean || Boolean(manifest.hooks));
     if (needsHookModule && manifest.js) {
         try {
-            oldModule = await importExtensionModule(internalId, manifest);
+            oldModule = await importExtensionModule(internalId, manifest, '', task);
         } catch (error) {
             console.warn(LOG_PREFIX, `Could not import ${externalId} before deletion:`, error);
         }
     }
     const deletionHook = oldModule ? findDeletionHook(manifest, oldModule) : null;
     const cleanupHook = oldModule ? findCleanupHook(manifest, oldModule) : null;
-    const managedAssessment = await assessManagedRuntime(internalId, manifest, isDisabled, null);
     let runtimeDisposed = isDisabled || !manifest.js;
     let disposalAttempted = false;
     const hookContext = Object.freeze({
@@ -1113,7 +1079,7 @@ async function confirmAndDelete(rawId, button) {
     try {
         if (shouldClean && oldModule) {
             try {
-                await invokeManifestHook(oldModule, manifest, 'clean', hookContext);
+                await invokeManifestHook(oldModule, manifest, 'clean', hookContext, task);
             } catch (hookError) {
                 console.error(LOG_PREFIX, `Clean hook failed for ${externalId}:`, hookError);
             }
@@ -1124,7 +1090,7 @@ async function confirmAndDelete(rawId, button) {
                 await promiseWithTimeout(
                     Promise.resolve(deletionHook.fn(hookContext)),
                     5000,
-                    `${deletionHook.name} hook timed out.`,
+                    `${deletionHook.name} hook timed out.`, task,
                 );
                 deletionHookSucceeded = true;
             } catch (hookError) {
@@ -1140,7 +1106,7 @@ async function confirmAndDelete(rawId, button) {
                     await promiseWithTimeout(
                         Promise.resolve(cleanupHook.fn(hookContext)),
                         5000,
-                        `${cleanupHook.name} hook timed out.`,
+                        `${cleanupHook.name} hook timed out.`, task,
                     );
                     runtimeDisposed = true;
                 } catch (hookError) {
@@ -1148,17 +1114,9 @@ async function confirmAndDelete(rawId, button) {
                 }
             }
         }
-        if (!runtimeDisposed && managedAssessment.eligible) {
-            disposalAttempted = true;
-            const disposal = await runtimeSupervisor.dispose(internalId);
-            log('Managed runtime disposed for deletion', { externalId, disposal });
-            runtimeDisposed = disposal.complete;
-            if (!disposal.complete) {
-                console.warn(LOG_PREFIX, `Managed deletion cleanup was incomplete for ${externalId}:`, disposal.failures);
-            }
-        }
 
-        await deleteRepository(externalId, isGlobal);
+        task.check();
+        await deleteRepository(externalId, isGlobal, task);
         repositoryDeleted = true;
         removeExtensionStyles(internalId, manifest);
         removeManagerRows(externalId);
@@ -1167,7 +1125,7 @@ async function confirmAndDelete(rawId, button) {
         runtimeGraphs.get(internalId)?.dispose();
         runtimeGraphs.delete(internalId);
         pendingApplications.delete(internalId);
-        runtimeSupervisor.discard(internalId);
+        reloadCounts.delete(internalId);
         extension_settings.disabledExtensions = (extension_settings.disabledExtensions ?? []).filter((name) => name !== internalId);
         await saveSettings();
         await loadExtensionSettings({}, false, false);
@@ -1182,9 +1140,9 @@ async function confirmAndDelete(rawId, button) {
         }
     } catch (error) {
         console.error(LOG_PREFIX, `Failed to delete ${externalId}:`, error);
-        if (!repositoryDeleted && disposalAttempted && !isDisabled && oldModule) {
+        if (!repositoryDeleted && disposalAttempted && !isDisabled && oldModule && !task.signal.aborted) {
             try {
-                await invokeManifestHook(oldModule, manifest, 'activate', { ...hookContext, reason: 'extension-delete-rollback' });
+                await invokeManifestHook(oldModule, manifest, 'activate', { ...hookContext, reason: 'extension-delete-rollback' }, task);
             } catch (rollbackError) {
                 console.error(LOG_PREFIX, 'Deletion rollback failed:', rollbackError);
             }
@@ -1198,7 +1156,7 @@ async function confirmAndDelete(rawId, button) {
                 await requestSeamlessRestart([displayName], 'delete');
             }
         } else {
-            notify('error', `${displayName} 删除失败：${error.message}`, '扩展删除失败');
+            notify('error', `${displayName} 删除未确认：${error.message}${disposalAttempted ? ' 页面运行时可能已经卸载，请刷新恢复并重新检查文件状态。' : ''}`, '扩展删除失败');
         }
     } finally {
         deleting.delete(externalId);
@@ -1207,7 +1165,7 @@ async function confirmAndDelete(rawId, button) {
     }
 }
 
-async function replaceStyles(internalId, oldManifest, newManifest, token) {
+async function replaceStyles(internalId, oldManifest, newManifest, token, task) {
     const oldUrl = oldManifest?.css ? buildAssetUrl(internalId, oldManifest.css) : null;
     const newUrl = newManifest?.css ? buildAssetUrl(internalId, newManifest.css) : null;
     const oldLinks = [...document.querySelectorAll('link[rel="stylesheet"][href]')]
@@ -1223,16 +1181,21 @@ async function replaceStyles(internalId, oldManifest, newManifest, token) {
     link.type = 'text/css';
     link.dataset.extensionHotReload = internalId;
     link.href = withCacheBuster(newUrl, token);
+    let loadListener, errorListener;
     try {
         await promiseWithTimeout(new Promise((resolve, reject) => {
-            link.addEventListener('load', resolve, { once: true });
-            link.addEventListener('error', () => reject(new Error('Updated stylesheet failed to load.')), { once: true });
+            loadListener = task.listen(link, 'load', resolve, { once: true });
+            errorListener = task.listen(link, 'error', () => reject(new Error('Updated stylesheet failed to load.')), { once: true });
             document.head.append(link);
-        }), ASSET_REQUEST_TIMEOUT, 'Updated stylesheet load timed out.');
+        }), ASSET_REQUEST_TIMEOUT, 'Updated stylesheet load timed out.', task);
     } catch (error) {
+        loadListener?.cancel();
+        errorListener?.cancel();
         link.remove();
         throw error;
     }
+    loadListener?.cancel();
+    errorListener?.cancel();
     oldLinks.forEach((oldLink) => oldLink.remove());
     return true;
 }
@@ -1257,6 +1220,9 @@ function updateManagerRow(externalId, newManifest, shortHash) {
 }
 
 async function updateOne(rawId, button = null, options = {}) {
+    if (!options.task) return runAction('update', task => updateOne(rawId, button, { ...options, task }));
+    const task = options.task;
+    task.check();
     // Freeze this operation's policy, including when settings change mid-request.
     const forceReload = (options.mode ?? settings.mode) === HOT_RELOAD_MODE.FORCE;
     const allowAutoRestart = !forceReload;
@@ -1289,10 +1255,9 @@ async function updateOne(rawId, button = null, options = {}) {
     let newManifest = null;
     let freshGraph = null;
     let graphActivated = false;
-    let helperHandoff = null;
 
     try {
-        oldManifest = await getManifest(internalId);
+        oldManifest = await getManifest(internalId, task);
         if (!oldManifest) throw new Error(`找不到 ${externalId} 的 manifest。`);
         runtimeManifests.set(internalId, oldManifest);
         const isGlobal = resolveExtensionType(extensionsApi.extensionTypes, externalId) === 'global';
@@ -1300,17 +1265,15 @@ async function updateOne(rawId, button = null, options = {}) {
         const isHelper = isTavernHelperManifest(oldManifest);
         // No need to import the old entry when there is no hook to call.
         const hasOldRuntimeHook = ['hot_reload', 'unload', 'disable', 'update'].some((key) => typeof oldManifest.hooks?.[key] === 'string');
-        const oldModule = !isDisabled && oldManifest.js && hasOldRuntimeHook
-            ? await importExtensionModule(internalId, oldManifest)
+        const oldModule = internalId !== SELF_ID && !isDisabled && oldManifest.js && hasOldRuntimeHook
+            ? await importExtensionModule(internalId, oldManifest, '', task)
             : null;
         const cleanupHook = oldModule ? findCleanupHook(oldManifest, oldModule) : null;
-        const managedAssessment = isHelper || forceReload ? { eligible: false, reason: 'managed-audit-not-needed' }
-            : await assessManagedRuntime(internalId, oldManifest, isDisabled, cleanupHook);
         let policy = classifyScriptReload({
             hasScript: Boolean(oldManifest.js),
             isDisabled,
             hasCleanupHook: Boolean(cleanupHook),
-            hasManagedRuntime: managedAssessment.eligible,
+            hasManagedRuntime: false,
             mode: forceReload ? HOT_RELOAD_MODE.FORCE : HOT_RELOAD_MODE.SAFE,
         });
 
@@ -1319,13 +1282,13 @@ async function updateOne(rawId, button = null, options = {}) {
             isGlobal,
             policy,
             cleanupHook: cleanupHook?.name,
-            managedAssessment,
         });
-        result = await updateRepository(externalId, isGlobal);
+        task.check();
+        result = await updateRepository(externalId, isGlobal, task);
         const token = `${result.shortCommitHash ?? 'updated'}-${Date.now()}`;
         if (result.isUpToDate && !pendingApplications.has(internalId)) {
             const runningVersion = forceReload && isHelper && !isDisabled ? readTavernHelperVersion(globalThis) : null;
-            if (runningVersion) newManifest = await fetchFreshManifest(internalId, token);
+            if (runningVersion) newManifest = await fetchFreshManifest(internalId, token, task);
             if (!newManifest || !isTavernHelperManifest(newManifest) || runningVersion === newManifest.version) {
                 const current = newManifest ?? oldManifest;
                 if (!options.quiet) notify('success', `${current.display_name ?? externalId} 已经是最新版本。`);
@@ -1337,10 +1300,12 @@ async function updateOne(rawId, button = null, options = {}) {
         pendingApplications.set(internalId, { runtimeTouched: false });
 
         await evictExtensionAssetCaches(internalId);
-        newManifest ??= await fetchFreshManifest(internalId, token);
+        newManifest ??= await fetchFreshManifest(internalId, token, task);
         updateVerified = true;
         const manifestStructureChanges = findManifestStructureChanges(oldManifest, newManifest);
-        if (!isDisabled && usesStartupOnlyChatSurface(globalThis.__TAURITAVERN__, oldManifest, newManifest)) {
+        if (internalId === SELF_ID || (reloadCounts.get(internalId) ?? 0) >= MAX_HOT_RELOADS) {
+            policy = { reloadScript: false, needsPageReload: true, reason: internalId === SELF_ID ? 'self-update' : 'module-budget' };
+        } else if (!isDisabled && usesStartupOnlyChatSurface(globalThis.__TAURITAVERN__, oldManifest, newManifest)) {
             policy = { reloadScript: false, needsPageReload: true, reason: 'startup-only-chat-surface' };
         } else if (!isDisabled && (manifestStructureChanges.length > 0 || (isHelper && !isTavernHelperManifest(newManifest)))) {
             policy = { reloadScript: false, needsPageReload: true, reason: 'manifest-structure-changed' };
@@ -1348,12 +1313,9 @@ async function updateOne(rawId, button = null, options = {}) {
         }
         if (!isDisabled && policy.reloadScript && !forceReload) {
             try {
-                const inspection = await inspectExtensionEntry(internalId, newManifest, token);
+                const inspection = await inspectExtensionEntry(internalId, newManifest, token, task);
                 const localDependencies = inspection.localDependencies;
-                if (policy.reason === 'managed' && inspection.risks.length > 0) {
-                    policy = { reloadScript: false, needsPageReload: true, reason: 'managed-source-risk' };
-                    log('Updated source is not eligible for managed reload', { externalId, risks: inspection.risks });
-                } else if (localDependencies.length > 0) {
+                if (localDependencies.length > 0) {
                     if (hasSelfManagedModules(newManifest)) {
                         log('Extension manages its own local modules', { externalId, localDependencies });
                     } else {
@@ -1366,14 +1328,10 @@ async function updateOne(rawId, button = null, options = {}) {
                 policy = { reloadScript: false, needsPageReload: true, reason: 'module-inspection-failed' };
             }
         }
-        if (forceReload && policy.reloadScript && isHelper && !cleanupHook) {
-            if (isGenerating()) throw new Error('酒馆助手正在参与当前生成，请等生成结束后再重试。');
-            helperHandoff = prepareTavernHelperHandoff({ root: globalThis, supervisor: runtimeSupervisor, owner: internalId });
-        }
         // Fetch and parse the entire supported graph before stopping old code.
         // This also covers single-file entries with computed dynamic imports.
         if (forceReload && policy.reloadScript && !hasSelfManagedModules(newManifest)) {
-            freshGraph = await prepareFreshGraph(internalId, newManifest, token);
+            freshGraph = await prepareFreshGraph(internalId, newManifest, token, task);
         }
         const hookContext = Object.freeze({
             reason: 'hot-update',
@@ -1381,50 +1339,29 @@ async function updateOne(rawId, button = null, options = {}) {
             previousManifest: structuredClone(oldManifest),
             manifest: structuredClone(newManifest),
         });
-        const assetWarmup = !isDisabled && policy.needsPageReload && allowAutoRestart
-            ? warmExtensionAssets(internalId, newManifest)
-            : Promise.resolve();
 
         let scriptReloaded = false;
         let styleReloaded = false;
         if (policy.reloadScript) {
-            if (helperHandoff) {
-                if (isGenerating()) throw new Error('当前正在生成消息，请等生成结束后重试热更新酒馆助手。');
-                runtimeTouched = true;
-                helperHandoff.unload();
-                const disposal = await runtimeSupervisor.dispose(internalId);
-                if (!disposal.complete) throw new Error(`酒馆助手资源清理失败：${disposal.failures.join('; ')}`);
-            } else if (policy.reason === 'managed') {
-                runtimeTouched = true;
-                const disposal = await runtimeSupervisor.dispose(internalId);
-                log('Managed runtime disposed', { externalId, disposal });
-                if (!disposal.complete) {
-                    throw new Error(`Managed runtime cleanup was incomplete: ${disposal.failures.join('; ')}`);
-                }
-            } else if (cleanupHook) {
+            task.check();
+            if (cleanupHook) {
                 runtimeTouched = true;
                 await promiseWithTimeout(
                     Promise.resolve(cleanupHook.fn(hookContext)),
                     5000,
-                    `${cleanupHook.name} hook timed out.`,
+                    `${cleanupHook.name} hook timed out.`, task,
                 );
-                runtimeSupervisor?.discard(internalId);
-            } else if (forceReload && runtimeSupervisor.getSnapshot(internalId).activeResources > 0) {
-                runtimeTouched = true;
-                const disposal = await runtimeSupervisor.dispose(internalId);
-                log('Best-effort forced runtime cleanup', { externalId, disposal });
-                if (!disposal.complete) {
-                    throw new Error(`已追踪资源清理失败：${disposal.failures.join('; ')}`);
-                }
             }
+            task.check();
             try {
                 runtimeTouched = true;
                 const newModule = freshGraph
-                    ? await promiseWithTimeout(import(freshGraph.entryUrl), ASSET_REQUEST_TIMEOUT, '新版模块加载超时。')
-                    : await importExtensionModule(internalId, newManifest, token);
-                await invokeManifestHook(newModule, newManifest, 'update', hookContext);
-                await invokeManifestHook(newModule, newManifest, 'activate', hookContext);
-                if (helperHandoff) await waitForTavernHelper(helperHandoff, newManifest.version);
+                    ? await promiseWithTimeout(import(freshGraph.entryUrl), ASSET_REQUEST_TIMEOUT, '新版模块加载超时。', task)
+                    : await importExtensionModule(internalId, newManifest, token, task);
+                await invokeManifestHook(newModule, newManifest, 'update', hookContext, task);
+                await invokeManifestHook(newModule, newManifest, 'activate', hookContext, task);
+                task.check();
+                reloadCounts.set(internalId, (reloadCounts.get(internalId) ?? 0) + 1);
                 runtimeModules.set(internalId, newModule);
                 runtimeGraphs.get(internalId)?.dispose();
                 runtimeGraphs.delete(internalId);
@@ -1434,35 +1371,26 @@ async function updateOne(rawId, button = null, options = {}) {
                 }
                 scriptReloaded = true;
             } catch (error) {
-                // A failed import/activation may already have registered new
-                // resources. Release that partial runtime before rollback.
-                if (runtimeSupervisor.getSnapshot(internalId).activeResources > 0) {
-                    const disposal = await runtimeSupervisor.dispose(internalId);
-                    if (!disposal.complete) console.warn(LOG_PREFIX, 'Partial runtime cleanup failed:', disposal.failures);
-                }
-                if (cleanupHook && oldModule) {
-                    try {
-                        await invokeManifestHook(oldModule, oldManifest, 'activate', { ...hookContext, reason: 'hot-update-rollback' });
-                    } catch (rollbackError) {
-                        console.error(LOG_PREFIX, 'Rollback failed:', rollbackError);
-                    }
-                }
+                // An arbitrary import/hook cannot be forcibly stopped. Keep the
+                // partial-runtime marker and require navigation; never reactivate
+                // an old runtime while timed-out code may still be executing.
                 throw error;
             }
         } else if (oldModule && !policy.needsPageReload) {
             runtimeTouched = true;
-            await invokeManifestHook(oldModule, oldManifest, 'update', hookContext);
+            await invokeManifestHook(oldModule, oldManifest, 'update', hookContext, task);
         }
 
-        if (!isDisabled && policy.reason !== 'startup-only-chat-surface' && settings.reloadStyles && (oldManifest.css || newManifest.css)) {
+        if (!isDisabled && !policy.needsPageReload && settings.reloadStyles && (oldManifest.css || newManifest.css)) {
             try {
-                styleReloaded = await replaceStyles(internalId, oldManifest, newManifest, token);
+                styleReloaded = await replaceStyles(internalId, oldManifest, newManifest, token, task);
             } catch (styleError) {
                 console.error(LOG_PREFIX, 'Stylesheet hot replacement failed:', styleError);
+                throw styleError;
             }
         }
 
-        await assetWarmup;
+        task.check();
 
         if (!policy.needsPageReload) {
             runtimeManifests.set(internalId, newManifest);
@@ -1475,6 +1403,8 @@ async function updateOne(rawId, button = null, options = {}) {
         if (policy.needsPageReload) {
             status = 'needs-page-reload';
             const reloadReason = {
+                'self-update': '更新器自身升级需要刷新以释放旧版运行环境',
+                'module-budget': '当前页面已达到模块换新上限，需要刷新释放浏览器模块缓存',
                 'startup-only-chat-surface': 'TauriTavern 托管聊天渲染只允许在页面启动时注册，不能在当前页面替换',
                 'multi-file-module': '检测到本地子模块，为避免浏览器复用旧模块缓存',
                 'module-inspection-failed': '无法确认本地子模块是否全部换新',
@@ -1491,7 +1421,7 @@ async function updateOne(rawId, button = null, options = {}) {
             status = forceReload
                 ? 'force-reloaded'
                 : policy.reason === 'managed' ? 'managed-reloaded' : 'hot-reloaded';
-            const method = forceReload ? `并强制热载入${freshGraph ? `（${freshGraph.moduleCount} 个模块）` : ''}`
+            const method = forceReload ? `并安全热载入${freshGraph ? `（${freshGraph.moduleCount} 个模块）` : ''}`
                 : policy.reason === 'managed' ? '并由 Runtime Supervisor 完成托管换新' : '并热载入';
             message = `${newManifest.display_name ?? externalId} 已更新${method}${styleReloaded ? '（含样式）' : ''}。`;
         } else if (!oldManifest.js) {
@@ -1514,15 +1444,15 @@ async function updateOne(rawId, button = null, options = {}) {
     } catch (error) {
         console.error(LOG_PREFIX, `Failed to update ${externalId}:`, error);
         if (repositoryUpdated && updateVerified) {
-            const displayName = newManifest?.display_name ?? oldManifest.display_name ?? externalId;
+            const displayName = newManifest?.display_name ?? oldManifest?.display_name ?? externalId;
             pendingApplications.set(internalId, { runtimeTouched });
             if (newManifest) {
                 updateManagerRow(externalId, newManifest, result?.shortCommitHash);
             }
-            const recovery = settings.seamlessFallback && allowAutoRestart
+            const recovery = settings.seamlessFallback && allowAutoRestart && error?.name !== 'AbortError'
                 ? '热载入未能安全完成，已自动切换无感重启恢复干净运行环境。'
                 : `热载入未完成，未自动刷新页面。${error.message} ${runtimeTouched ? '运行时可能已部分变更，请手动刷新恢复。' : '旧运行时尚未卸载；可重试热载入或手动刷新。'}`;
-            const message = `${displayName} 的 Git 更新已完成；${recovery}`;
+            const message = `${displayName} 的文件更新已完成；${recovery}`;
             log('Post-update failure requires a clean runtime', { externalId, runtimeTouched, error });
             if (!options.quiet) notify('warning', message);
             return {
@@ -1532,12 +1462,12 @@ async function updateOne(rawId, button = null, options = {}) {
                 message,
                 displayName,
                 updateVerified,
-                allowAutoRestart,
+                allowAutoRestart: allowAutoRestart && error?.name !== 'AbortError',
                 recoveryReason: runtimeTouched ? 'runtime-touched' : 'post-update-failure',
             };
         }
         if (repositoryUpdated) {
-            const displayName = oldManifest.display_name ?? externalId;
+            const displayName = oldManifest?.display_name ?? externalId;
             const message = `${displayName} 的更新接口已返回成功，但无法验证新版 manifest；为避免失败后误重启，本次不会自动重启。请重新打开扩展管理器确认版本，必要时手动刷新。`;
             if (!options.quiet) notify('warning', message);
             return {
@@ -1560,6 +1490,7 @@ async function updateOne(rawId, button = null, options = {}) {
 }
 
 async function updateAllInstalled(button, options = {}) {
+    if (!options.task) return runAction('batch', task => updateAllInstalled(button, { ...options, task }));
     if (button.disabled || bulkUpdating) return;
     const mode = options.mode ?? settings.mode;
     const targets = getInstalledUpdateTargets().filter(({ id }) => !options.enabledOnly || !extension_settings.disabledExtensions?.includes(id));
@@ -1576,8 +1507,9 @@ async function updateAllInstalled(button, options = {}) {
     const results = [];
     try {
         for (const { id } of targets) {
+            options.task.check();
             if (label) label.textContent = `更新中 ${results.length + 1}/${targets.length}`;
-            const result = await updateOne(id, null, { mode, quiet: true }).catch((error) => {
+            const result = await updateOne(id, null, { mode, quiet: true, task: options.task }).catch((error) => {
                 console.error(LOG_PREFIX, `Could not update ${id}:`, error);
                 return { status: 'failed' };
             });
@@ -1590,6 +1522,7 @@ async function updateAllInstalled(button, options = {}) {
         if (label) label.textContent = originalLabel;
     }
 
+    options.task.check();
     const count = (...statuses) => results.filter(({ status }) => statuses.includes(status)).length;
     const restart = mode !== HOT_RELOAD_MODE.FORCE && settings.mode !== HOT_RELOAD_MODE.FORCE && settings.seamlessFallback
         ? results.filter(shouldAutoRestartUpdate) : [];
@@ -1611,154 +1544,60 @@ async function updateAllInstalled(button, options = {}) {
 }
 
 function scheduleEnsureUi() {
-    if (managerUiFrame !== null) return;
+    if (managerUiFrame !== null || !managerTask || managerTask.closed) return;
     managerUiFrame = requestAnimationFrame(() => {
+        managerFrameResource?.release();
+        managerFrameResource = null;
         managerUiFrame = null;
-        if (managerFullRefresh) {
-            managerFullRefresh = false;
-            ensureUi();
-        } else {
-            ensureUi(managerDirtyBlocks, managerDirtyScopes);
-        }
-        managerDirtyBlocks.clear();
-        managerDirtyScopes.clear();
+        if (initialized) ensureUi();
+    });
+    managerFrameResource = managerTask.track('animation-frame', () => {
+        if (managerUiFrame !== null) cancelAnimationFrame(managerUiFrame);
+        managerUiFrame = null;
+        managerFrameResource = null;
     });
 }
 
-function mutationContainsManagerUi(mutation) {
-    if (mutation.type !== 'childList' || !(mutation.target instanceof Element)) return false;
-    const target = mutation.target;
-    if (target.closest(`#${ROOT_ID}, .${BULK_BUTTON_CLASS}`)) return false;
-    // Ignore our own bulk-button insertion, which otherwise schedules a second frame.
-    if (!mutation.removedNodes.length && mutation.addedNodes.length
-        && Array.from(mutation.addedNodes).every((node) => node instanceof Element && node.matches(`.${BULK_BUTTON_CLASS}`))) return false;
-    const manager = target.closest('.extensions_info');
-    if (manager) {
-        const block = target.closest('.extension_block');
-        if (block) managerDirtyBlocks.add(block);
-        else {
-            managerDirtyScopes.add(manager);
-            for (const node of mutation.addedNodes) {
-                if (!(node instanceof Element)) continue;
-                if (node.matches('.extension_block')) managerDirtyBlocks.add(node);
-                for (const block of node.querySelectorAll('.extension_block')) managerDirtyBlocks.add(block);
-            }
-        }
-        return true;
-    }
-    const popup = target.closest('.popup, dialog, .dialogue_popup, #dialogue_popup');
-    if (popup?.querySelector('.extensions_info')) {
-        managerDirtyScopes.add(popup);
-        return true;
-    }
-    return Boolean(managerSettingsHost?.contains(target) && !document.getElementById(ROOT_ID));
+function stopManagerSession() {
+    managerTask?.close('扩展管理器已关闭');
+    managerTask = null;
+    runtimeSupervisor.cancelAll('功能界面已关闭；已发送的服务器更新可能仍会完成');
+    if (managerUiFrame !== null) cancelAnimationFrame(managerUiFrame);
+    managerUiFrame = null;
 }
 
-function stopManagerDiscovery() {
-    managerDiscoveryObserver?.disconnect();
-    managerDiscoveryObserver = null;
-    if (managerDiscoveryTimer !== null) clearTimeout(managerDiscoveryTimer);
-    managerDiscoveryTimer = null;
-}
-
-function refreshManagerObservation() {
-    const host = getSettingsHost();
-    const managers = document.querySelectorAll('.extensions_info');
-    const scopes = new Set();
-    if (host) scopes.add(host);
-    for (const manager of managers) {
-        scopes.add(manager);
-        const popup = manager.closest('.popup, dialog, .dialogue_popup, #dialogue_popup');
-        if (popup) scopes.add(popup);
-    }
-    const anchors = new Set([document.body]);
-    if (document.documentElement) anchors.add(document.documentElement);
-    if (host) {
-        managerHostAnchors.clear();
-        for (let parent = host.parentElement; parent; parent = parent.parentElement) managerHostAnchors.add(parent);
-    }
-    // Keep the last connected host parents while a dynamic host is temporarily
-    // absent, so a later replacement is detected without a whole-page subtree.
-    for (const parent of managerHostAnchors) {
-        if (parent.isConnected) anchors.add(parent);
-        else managerHostAnchors.delete(parent);
-    }
-    // Unknown/reused popup shells need only shallow mount detection. Do not
-    // subscribe to world-info or other unrelated dialogs' whole subtrees.
-    for (const popup of document.querySelectorAll('.popup, dialog, .dialogue_popup, #dialogue_popup')) {
-        anchors.add(popup);
-        for (const child of popup.children) anchors.add(child);
-        for (const content of popup.querySelectorAll('.popup-body, .popup-content')) anchors.add(content);
-    }
-    for (const scope of scopes) {
-        for (let parent = scope.parentElement; parent; parent = parent.parentElement) anchors.add(parent);
-    }
-    const changed = host !== managerSettingsHost || scopes.size !== managerScopes.size || anchors.size !== managerAnchors.size
-        || [...scopes].some((scope) => !managerScopes.has(scope)) || [...anchors].some((anchor) => !managerAnchors.has(anchor));
-    if (changed) {
-        managerObserver.disconnect();
-        managerMountObserver.disconnect();
-        for (const scope of scopes) managerObserver.observe(scope, { childList: true, subtree: true });
-        for (const anchor of anchors) managerMountObserver.observe(anchor, { childList: true });
-        managerScopes = scopes;
-        managerAnchors = anchors;
-        managerSettingsHost = host;
-        managerFullRefresh = true;
-        scheduleEnsureUi();
-    }
-    return { hasHost: Boolean(host), hasManager: managers.length > 0 };
-}
-
-function mutationChangesManagerMount(mutation) {
-    for (const scope of managerScopes) if (!scope.isConnected) return true;
-    for (const anchor of managerAnchors) if (!anchor.isConnected) return true;
-    for (const node of mutation.addedNodes) {
-        if (!(node instanceof Element)) continue;
-        const selector = `${MANAGER_UI_SELECTOR}, .popup, dialog, .dialogue_popup, #dialogue_popup`;
-        if (node.matches(selector) || node.querySelector(selector)) return true;
-    }
-    return false;
-}
-
-function watchForManagerMount(needsManager = false) {
-    if (managerDiscoveryObserver) return;
-    managerDiscoveryObserver = new MutationObserver((mutations) => {
-        if (!mutations.some(mutationChangesManagerMount)) return;
-        const state = refreshManagerObservation();
-        if (state.hasHost && (!needsManager || state.hasManager)) stopManagerDiscovery();
-    });
-    managerDiscoveryObserver.observe(document.body, { childList: true, subtree: true });
-    // Startup/opening discovery is bounded. Steady-state mounting uses shallow
-    // shell/ancestor anchors and local subtree observation, never chat subtree.
-    managerDiscoveryTimer = setTimeout(stopManagerDiscovery, 4000);
-}
-
+// Discovery runs only after an explicit manager-open click, for at most 4s.
+// After mounting, observe only that popup and its immediate parent until close.
 function startObserver() {
-    managerObserver?.disconnect();
-    managerMountObserver?.disconnect();
-    stopManagerDiscovery();
-    managerSettingsHost = null;
-    managerScopes.clear();
-    managerAnchors.clear();
-    managerHostAnchors.clear();
-    managerObserver = new MutationObserver((mutations) => {
-        let relevant = false;
-        for (const mutation of mutations) {
-            if (mutationContainsManagerUi(mutation)) relevant = true;
-        }
-        if (mutations.some(mutationChangesManagerMount)) refreshManagerObservation();
-        if (relevant) scheduleEnsureUi();
-    });
-    managerMountObserver = new MutationObserver((mutations) => {
-        if (mutations.some(mutationChangesManagerMount)) refreshManagerObservation();
-    });
-    const state = refreshManagerObservation();
-    if (!state.hasHost) watchForManagerMount();
-    ensureUi();
+    if (managerTask && !managerTask.closed) return;
+    const task = managerTask = runtimeSupervisor.start('manager-ui');
+    let discovery, deadline;
+    const mount = () => {
+        if (task.closed) return false;
+        const manager = document.querySelector('.extensions_info');
+        if (!manager) return false;
+        discovery?.cancel();
+        deadline?.cancel();
+        const popup = manager.closest('.popup, dialog, .dialogue_popup, #dialogue_popup') ?? manager;
+        task.listen(popup, 'close', stopManagerSession, { once: true });
+        task.listen(popup, 'click', event => {
+            if (event.target.closest?.('.popup-button-close, .popup-button-ok, #dialogue_popup_ok, #dialogue_popup_cancel')) stopManagerSession();
+        });
+        task.observe(popup, { childList: true, subtree: true }, () => scheduleEnsureUi());
+        if (popup.parentElement) task.observe(popup.parentElement, { childList: true }, () => {
+            if (!popup.isConnected || !manager.isConnected) stopManagerSession();
+        });
+        scheduleEnsureUi();
+        return true;
+    };
+    if (mount()) return;
+    discovery = task.observe(document.body, { childList: true, subtree: true }, mount);
+    deadline = task.timeout(() => { task.close(); if (managerTask === task) managerTask = null; }, 4000);
 }
 
 function teardown() {
     document.removeEventListener('click', captureUpdateClick, true);
+    if (event_types.EXTENSION_SETTINGS_LOADED) eventSource.removeListener(event_types.EXTENSION_SETTINGS_LOADED, handleSettingsLoaded);
     if (compatibilityReadyListener) {
         document.removeEventListener('DOMContentLoaded', compatibilityReadyListener);
         compatibilityReadyListener = null;
@@ -1777,63 +1616,60 @@ function teardown() {
         eventSource.removeListener(event_types.GENERATION_STOPPED, generationResumeHandler);
         generationResumeHandler = null;
     }
-    managerObserver?.disconnect();
-    managerObserver = null;
-    managerMountObserver?.disconnect();
-    managerMountObserver = null;
-    stopManagerDiscovery();
-    managerSettingsHost = null;
-    managerScopes.clear();
-    managerAnchors.clear();
-    managerHostAnchors.clear();
-    managerDirtyBlocks.clear();
-    managerDirtyScopes.clear();
-    managerFullRefresh = false;
-    if (managerUiFrame !== null) {
-        cancelAnimationFrame(managerUiFrame);
-        managerUiFrame = null;
-    }
+    stopManagerSession();
+    restoreTask = null;
+    // Do not revoke URLs belonging to other extensions that are still running.
+    // Their current namespace is necessary for the next explicit cleanup hook.
+    if (globalThis[INSTANCE_SYMBOL] === teardown) delete globalThis[INSTANCE_SYMBOL];
     document.getElementById(ROOT_ID)?.remove();
     document.getElementById(RESTART_OVERLAY_ID)?.remove();
     document.querySelectorAll(`.${BULK_BUTTON_CLASS}`).forEach((button) => button.remove());
     initialized = false;
+    disposed = true;
 }
 
 function initialize() {
-    if (initialized) return;
-    runtimeSupervisor.setEnabled?.(true);
+    if (initialized || disposed) return;
+    globalThis[INSTANCE_SYMBOL]?.();
+    globalThis[INSTANCE_SYMBOL] = teardown;
     initialized = true;
     loadSettings();
     log('Runtime Supervisor status', runtimeSupervisor.getStatus());
     scheduleRestartStateRestore();
     renderSettings();
     document.addEventListener('click', captureUpdateClick, true);
-    startObserver();
-    console.info(LOG_PREFIX, 'Loaded.');
+    if (event_types.EXTENSION_SETTINGS_LOADED) eventSource.on(event_types.EXTENSION_SETTINGS_LOADED, handleSettingsLoaded);
+    console.info(LOG_PREFIX, 'Loaded; idle until requested.');
+}
+
+function handleSettingsLoaded() { if (initialized) ensureUi(); }
+
+export function getDiagnostics() {
+    return { ...runtimeSupervisor.getStatus(), liveModules: runtimeModules.size,
+        liveGraphs: runtimeGraphs.size, pending: pendingApplications.size };
 }
 
 export function onActivate() {
+    disposed = false;
     initialize();
 }
 
 export function onInstall() {
+    disposed = false;
     initialize();
     ensureUi();
 }
 
 export function onUpdate() {
-    loadSettings();
-    renderSettings();
+    if (initialized) { loadSettings(); renderSettings(); }
 }
 
 export function onDisable() {
     teardown();
-    runtimeSupervisor.setEnabled?.(false);
 }
 
-export function onHotUnload(context) {
+export function onHotUnload() {
     teardown();
-    if (context?.reason === 'extension-delete') runtimeSupervisor.setEnabled?.(false);
 }
 
 // Compatibility with SillyTavern versions that load extension modules but do
