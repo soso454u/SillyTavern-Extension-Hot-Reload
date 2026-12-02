@@ -13,7 +13,7 @@ function fixture(overrides = {}) {
     const nextManifest = { ...oldManifest, version: '2' };
     const supervisor = createRuntimeSupervisor();
     const context = {
-        ...core, structuredClone, LOG_PREFIX: '[test]', console: { error() {}, warn() {} },
+        ...core, structuredClone, ASSET_REQUEST_TIMEOUT: 15000, LOG_PREFIX: '[test]', console: { error() {}, warn() {} },
         SELF_ID: 'third-party/Self', MAX_HOT_RELOADS: 3, reloadCounts: new Map(),
         settings: { mode: 'force', seamlessFallback: true, reloadStyles: false },
         runtimeManifests: new Map(), runtimeModules: new Map(), runtimeGraphs: new Map(), pendingApplications: new Map(),
@@ -148,15 +148,23 @@ test('an explicit batch checks all installed targets and stops before the next i
     const fn = source.slice(a, source.indexOf('\nfunction scheduleEnsureUi(', a));
     const supervisor = createRuntimeSupervisor();
     const calls = [];
+    let scans = 0, passedIndex;
     const context = { ...core, BULK_BUTTON_CLASS: 'bulk', bulkUpdating: false,
-        settings: { mode: 'force' }, runAction: (label, cb) => supervisor.run(label, cb),
+        managerUiState: null, settings: { mode: 'force' }, runAction: (label, cb) => supervisor.run(label, cb),
+        document: { querySelectorAll() { scans++; return [{ dataset: { name: 'third-party/one' }, matches: () => true }]; } },
+        indexManagerSubtree(index, root) { root.querySelectorAll('.extensions_info .extension_block').forEach(block => index.set(block.dataset.name, new Set([block]))); },
+        addIndexedBlock(index, block) { let rows = index.get(block.dataset.name); if (!rows) index.set(block.dataset.name, rows = new Set()); rows.add(block); },
+        batchRowIndexes: new Set(),
         getInstalledUpdateTargets: () => [{ id: 'third-party/one' }, { id: 'third-party/two' }],
-        updateOne: async (id, _button, { task }) => { calls.push(id); task.close('cancelled'); return { status: 'up-to-date' }; },
+        updateOne: async (id, _button, { task, rowIndex }) => { calls.push(id); passedIndex = rowIndex; task.close('cancelled'); return { status: 'up-to-date' }; },
         notify() {}, console };
     const update = vm.runInNewContext(`(${fn})`, context);
     const button = { disabled: false, classList: { contains: () => false }, querySelector: () => null };
     await assert.rejects(update(button), { name: 'AbortError' });
     assert.deepEqual(calls, ['third-party/one']);
+    assert.equal(scans, 1);
+    assert.equal(passedIndex.size, 0);
+    assert.equal(context.batchRowIndexes.size, 0);
     assert.equal(button.disabled, false);
     assert.equal(supervisor.state, 'IDLE');
 });
@@ -170,4 +178,33 @@ test('cancelling after a verified download never schedules an automatic restart'
     assert.equal(result.allowAutoRestart, false);
     assert.equal(core.shouldAutoRestartUpdate(result), false);
     assert.equal(f.supervisor.state, 'IDLE');
+});
+
+
+test('a prepared but unactivated graph is disposed on import failure without touching the live graph', async () => {
+    let disposed = 0;
+    const f = withHooks({ prepareFreshGraph: async () => ({ entryUrl: 'blob:unloadable', dispose() { disposed++; } }) });
+    const oldGraph = { dispose() { throw new Error('live graph must survive failed preparation/import'); } };
+    f.context.runtimeGraphs.set('third-party/Demo', oldGraph);
+    const result = await f.update('Demo');
+    assert.equal(result.status, 'needs-page-reload');
+    assert.equal(disposed, 1);
+    assert.equal(f.context.runtimeGraphs.get('third-party/Demo'), oldGraph);
+});
+
+test('on-demand diagnostics distinguish runtime namespaces, graph modules and temporary resources', () => {
+    const a = source.indexOf('export function getDiagnostics()');
+    const fn = source.slice(a, source.indexOf('\nexport function onActivate()', a)).replace('export ', '');
+    const cacheClear = { durationMs: 12, cacheCount: 2, scannedEntries: 100, deleted: 3, status: '完成' };
+    const context = { runtimeSupervisor: { getStatus: () => ({ state: 'IDLE', tasks: 0, resources: 0 }) },
+        runtimeGraphs: new Map([['a', { moduleCount: 3 }], ['b', { moduleCount: 4 }]]),
+        runtimeModules: new Map([['a', {}], ['b', {}]]), pendingApplications: new Map(), lastCacheClear: cacheClear };
+    const diagnostics = vm.runInNewContext(`(${fn})`, context)();
+    assert.equal(diagnostics.runningNamespaces, 2);
+    assert.equal(diagnostics.retainedGraphs, 2);
+    assert.equal(diagnostics.graphModules, 7);
+    assert.equal(diagnostics.temporaryTasks, 0);
+    assert.equal(diagnostics.temporaryResources, 0);
+    diagnostics.cacheClear.deleted = 999;
+    assert.equal(cacheClear.deleted, 3);
 });

@@ -92,6 +92,10 @@ const runtimeSupervisor = createRuntimeSupervisor();
 let managerTask = null;
 let managerUiFrame = null;
 let managerFrameResource = null;
+let managerUiState = null;
+let managerMutations = [];
+const batchRowIndexes = new Set();
+let lastCacheClear = { durationMs: null, cacheCount: 0, scannedEntries: 0, deleted: 0, status: '未执行' };
 let settings = null;
 let compatibilityReadyListener = null;
 let restoreReadyHandler = null;
@@ -337,7 +341,7 @@ function renderSettings() {
     diagnose.textContent = '查看任务诊断';
     diagnose.addEventListener('click', () => {
         const status = getDiagnostics();
-        notify('info', `${status.state}；任务 ${status.tasks}，临时资源 ${status.resources}，当前热载入模块 ${status.liveModules}，待刷新 ${status.pending}。`);
+        notify('info', `${status.state}；运行扩展 ${status.runningNamespaces}，保留模块图 ${status.retainedGraphs}（${status.graphModules} 个模块），临时任务 ${status.temporaryTasks} / 资源 ${status.temporaryResources}，待刷新 ${status.pending}；缓存清理 ${status.cacheClear.status}${status.cacheClear.durationMs === null ? '' : `，${status.cacheClear.durationMs}ms / ${status.cacheClear.cacheCount} 个缓存 / 扫描 ${status.cacheClear.scannedEntries} 项 / 删除 ${status.cacheClear.deleted} 项`}。`);
     });
     footer.prepend(diagnose, cancel);
     body.append(protocol, footer);
@@ -428,6 +432,92 @@ function ensureUi(blocks = null, scopes = null) {
     if (!document.getElementById(ROOT_ID)) renderSettings();
     else if (blocks === null) refreshSingleUpdateTargets();
     decorateManager(blocks, scopes);
+}
+
+function addIndexedBlock(index, block) {
+    if (!block?.isConnected || !block.matches('.extension_block') || !block.dataset.name) return;
+    let id;
+    try { id = normalizeExternalId(block.dataset.name); } catch { return; }
+    let rows = index.get(id);
+    if (!rows) index.set(id, rows = new Set());
+    rows.add(block);
+}
+
+function removeIndexedBlock(index, block, name = block.dataset.name) {
+    let id;
+    try { id = normalizeExternalId(name); } catch { return; }
+    const rows = index.get(id);
+    rows?.delete(block);
+    if (rows?.size === 0) index.delete(id);
+}
+
+function indexManagerSubtree(index, root) {
+    if (!root?.isConnected && root !== document) return;
+    if (root.matches?.('.extensions_info .extension_block')) addIndexedBlock(index, root);
+    root.querySelectorAll('.extensions_info .extension_block').forEach((block) => addIndexedBlock(index, block));
+}
+
+function indexManagerToolbar(toolbar, state) {
+    if (!toolbar?.isConnected || !state.popup.contains(toolbar)) return;
+    state.toolbars.add(toolbar);
+    if (!toolbar.querySelector(`.${BULK_BUTTON_CLASS}`) && settings?.showBulkButton) toolbar.prepend(makeBulkButton());
+}
+
+function initializeManagerIndex(manager, state) {
+    if (!manager?.isConnected) return;
+    indexManagerSubtree(state.rows, manager);
+    for (const index of batchRowIndexes) indexManagerSubtree(index, manager);
+    for (const toolbar of findManagerToolbars(state.popup)) indexManagerToolbar(toolbar, state);
+    for (const rows of state.rows.values()) decorateManager(rows, []);
+}
+
+function processManagerMutations(records) {
+    const state = managerUiState;
+    if (!state || !managerTask || managerTask.closed) return;
+    const added = new Set(), changedRows = new Set(), controls = new Set(), changedToolbars = new Set();
+    const eachIndex = (callback) => { callback(state.rows); for (const index of batchRowIndexes) callback(index); };
+    // Remove first, then inspect the final mounted DOM. Moved/replaced nodes
+    // are indexed once, and removed subtrees cannot retain detached rows.
+    for (const record of records) {
+        if (record.type === 'attributes') eachIndex((index) => removeIndexedBlock(index, record.target, record.oldValue));
+        for (const node of record.removedNodes ?? []) {
+            if (node.nodeType !== 1) continue;
+            if (node.matches('.extension_block')) eachIndex((index) => removeIndexedBlock(index, node));
+            node.querySelectorAll('.extension_block').forEach((block) => eachIndex((index) => removeIndexedBlock(index, block)));
+        }
+        const target = record.target?.nodeType === 1 ? record.target : record.target?.parentElement;
+        for (const toolbar of state.toolbars) if (target && toolbar.contains(target)) changedToolbars.add(toolbar);
+        const row = target?.closest('.extension_block');
+        if (row) changedRows.add(row);
+        const control = target?.closest('button, .menu_button, [role="button"]');
+        if (control) controls.add(control);
+        for (const node of record.addedNodes ?? []) if (node.nodeType === 1 && node.isConnected && state.popup.contains(node)) added.add(node);
+    }
+    // Collapse overlapping mutation subtrees before querying their descendants.
+    for (const node of added) {
+        let parent = node.parentElement;
+        while (parent && !added.has(parent)) parent = parent.parentElement;
+        if (parent) continue;
+        if (node.matches('.extension_block')) changedRows.add(node);
+        node.querySelectorAll('.extension_block').forEach((row) => changedRows.add(row));
+        if (node.matches('.extensions_toolbar')) indexManagerToolbar(node, state);
+        node.querySelectorAll('.extensions_toolbar').forEach((toolbar) => indexManagerToolbar(toolbar, state));
+        if (node.matches('button, .menu_button, [role="button"]')) controls.add(node);
+        node.querySelectorAll('button, .menu_button, [role="button"]').forEach((control) => controls.add(control));
+    }
+    for (const row of changedRows) {
+        if (!row.isConnected || !state.popup.contains(row) || !row.closest('.extensions_info')) continue;
+        eachIndex((index) => addIndexedBlock(index, row));
+        decorateManager([row], []);
+    }
+    for (const control of controls) {
+        if (!control.isConnected || !state.popup.contains(control) || control.closest(`.${BULK_BUTTON_CLASS}`) || bulkUpdateScope(control) !== 'all') continue;
+        indexManagerToolbar(control.closest('.extensions_toolbar, .popup-controls, #dialogue_popup_controls, .dialogue_popup_controls') ?? control.parentElement, state);
+    }
+    for (const toolbar of state.toolbars) {
+        if (!toolbar.isConnected || !state.popup.contains(toolbar)) state.toolbars.delete(toolbar);
+    }
+    for (const toolbar of changedToolbars) indexManagerToolbar(toolbar, state);
 }
 
 function findActionButton(event, selector) {
@@ -922,26 +1012,49 @@ async function fetchFreshManifest(internalId, token, task) {
 }
 
 async function evictExtensionAssetCaches(internalId) {
-    if (!('caches' in globalThis)) return 0;
+    const started = performance.now();
+    if (!('caches' in globalThis)) {
+        lastCacheClear = { durationMs: Math.round(performance.now() - started), cacheCount: 0, scannedEntries: 0, deleted: 0, status: 'Cache Storage 不可用' };
+        return 0;
+    }
     const manifestPath = new URL(buildAssetUrl(internalId, 'manifest.json'), location.origin).pathname;
     const extensionPrefix = manifestPath.slice(0, -'manifest.json'.length);
+    const urlPrefix = `${location.origin}${extensionPrefix}`;
     let deleted = 0;
+    let scannedEntries = 0;
+    let cacheCount = 0;
+    let status = '完成';
 
     try {
-        const cacheResults = await Promise.all((await caches.keys()).map(async (cacheName) => {
-            const cache = await caches.open(cacheName);
-            const matches = (await cache.keys()).filter((request) => {
-                const url = new URL(request.url);
-                return url.origin === location.origin && url.pathname.startsWith(extensionPrefix);
-            });
-            const results = await Promise.allSettled(matches.map((request) => cache.delete(request)));
-            return results.filter((result) => result.status === 'fulfilled' && result.value).length;
-        }));
-        deleted = cacheResults.reduce((total, count) => total + count, 0);
+        const cacheNames = await caches.keys();
+        cacheCount = cacheNames.length;
+        // Cache Storage has no prefix lookup. Scan one cache at a time and
+        // delete serially to bound retained request arrays and promise work.
+        for (const cacheName of cacheNames) {
+            try {
+                const cache = await caches.open(cacheName);
+                const requests = await cache.keys();
+                scannedEntries += requests.length;
+                for (const request of requests) {
+                    if (!request.url.startsWith(urlPrefix)) continue;
+                    try { if (await cache.delete(request)) deleted++; }
+                    catch (error) {
+                        status = '部分失败';
+                        console.warn(LOG_PREFIX, `Could not delete a cached asset for ${internalId}:`, error);
+                    }
+                }
+            } catch (error) {
+                status = '部分失败';
+                console.warn(LOG_PREFIX, `Could not scan cache ${cacheName} for ${internalId}:`, error);
+            }
+        }
     } catch (error) {
+        status = '扫描失败';
         console.warn(LOG_PREFIX, `Could not clear cached assets for ${internalId}:`, error);
+    } finally {
+        lastCacheClear = { durationMs: Math.round(performance.now() - started), cacheCount, scannedEntries, deleted, status };
     }
-    log('Evicted cached extension assets', { internalId, deleted });
+    log('Evicted cached extension assets', { internalId, ...lastCacheClear });
     return deleted;
 }
 
@@ -1200,12 +1313,29 @@ async function replaceStyles(internalId, oldManifest, newManifest, token, task) 
     return true;
 }
 
-function updateManagerRow(externalId, newManifest, shortHash) {
-    const pending = pendingApplications.has(toInternalId(externalId));
-    for (const block of document.querySelectorAll('.extension_block')) {
-        if (block.dataset.name !== externalId) {
-            continue;
-        }
+function updateManagerRow(externalId, newManifest, shortHash, rowIndex = null) {
+    const internalId = toInternalId(externalId);
+    const pendingState = pendingApplications.get(internalId);
+    const pending = Boolean(pendingState);
+    if (managerMutations.length) {
+        const records = managerMutations;
+        managerMutations = [];
+        processManagerMutations(records);
+    }
+    const index = rowIndex ?? managerUiState?.rows;
+    let rows = index?.get(externalId);
+    if (rows) {
+        for (const block of rows) if (!block.isConnected) rows.delete(block);
+        if (!rows.size) index.delete(externalId);
+    }
+    if (!rows?.size) {
+        // Only this ID is queried when a host rerender beats observer delivery.
+        // CSS.escape also keeps unusual (valid) extension names safe.
+        const scope = managerUiState?.popup ?? document;
+        rows = scope.querySelectorAll(`.extensions_info .extension_block[data-name="${CSS.escape(externalId)}"]`);
+        if (index) for (const block of rows) addIndexedBlock(index, block);
+    }
+    for (const block of rows) {
         block.querySelector('.extension_name')?.classList.remove('update_available');
         const version = block.querySelector('.extension_version');
         if (version) {
@@ -1213,7 +1343,7 @@ function updateManagerRow(externalId, newManifest, shortHash) {
         }
         const updateButton = block.querySelector('.btn_update');
         updateButton?.classList.toggle('displayNone', !pending);
-        if (updateButton) updateButton.title = pendingApplications.get(toInternalId(externalId))?.runtimeTouched
+        if (updateButton) updateButton.title = pendingState?.runtimeTouched
             ? '运行时已部分变更，请手动刷新恢复'
             : pending ? '文件已更新，点击重试应用到当前页面' : '扩展已更新';
     }
@@ -1292,7 +1422,7 @@ async function updateOne(rawId, button = null, options = {}) {
             if (!newManifest || !isTavernHelperManifest(newManifest) || runningVersion === newManifest.version) {
                 const current = newManifest ?? oldManifest;
                 if (!options.quiet) notify('success', `${current.display_name ?? externalId} 已经是最新版本。`);
-                updateManagerRow(externalId, current, result.shortCommitHash);
+                updateManagerRow(externalId, current, result.shortCommitHash, options.rowIndex);
                 return { status: 'up-to-date', result, displayName: current.display_name ?? externalId };
             }
         }
@@ -1396,7 +1526,7 @@ async function updateOne(rawId, button = null, options = {}) {
             runtimeManifests.set(internalId, newManifest);
             pendingApplications.delete(internalId);
         }
-        updateManagerRow(externalId, newManifest, result.shortCommitHash);
+        updateManagerRow(externalId, newManifest, result.shortCommitHash, options.rowIndex);
 
         let status = 'files-updated';
         let message;
@@ -1447,7 +1577,7 @@ async function updateOne(rawId, button = null, options = {}) {
             const displayName = newManifest?.display_name ?? oldManifest?.display_name ?? externalId;
             pendingApplications.set(internalId, { runtimeTouched });
             if (newManifest) {
-                updateManagerRow(externalId, newManifest, result?.shortCommitHash);
+                updateManagerRow(externalId, newManifest, result?.shortCommitHash, options.rowIndex);
             }
             const recovery = settings.seamlessFallback && allowAutoRestart && error?.name !== 'AbortError'
                 ? '热载入未能安全完成，已自动切换无感重启恢复干净运行环境。'
@@ -1499,6 +1629,22 @@ async function updateAllInstalled(button, options = {}) {
         return;
     }
 
+    // The index belongs to this task and is cleared immediately on cancellation.
+    const rowIndex = new Map();
+    if (managerUiState?.initialized) {
+        if (managerMutations.length) {
+            const records = managerMutations;
+            managerMutations = [];
+            processManagerMutations(records);
+        }
+        for (const rows of managerUiState.rows.values()) for (const block of rows) addIndexedBlock(rowIndex, block);
+    } else indexManagerSubtree(rowIndex, document);
+    batchRowIndexes.add(rowIndex);
+    const rowResource = options.task.track('batch-row-index', () => {
+        batchRowIndexes.delete(rowIndex);
+        rowIndex.clear();
+    });
+
     bulkUpdating = true;
     button.disabled = true;
     button.querySelector('i')?.classList.add('fa-spin');
@@ -1509,13 +1655,15 @@ async function updateAllInstalled(button, options = {}) {
         for (const { id } of targets) {
             options.task.check();
             if (label) label.textContent = `更新中 ${results.length + 1}/${targets.length}`;
-            const result = await updateOne(id, null, { mode, quiet: true, task: options.task }).catch((error) => {
+            const result = await updateOne(id, null, { mode, quiet: true, task: options.task, rowIndex }).catch((error) => {
                 console.error(LOG_PREFIX, `Could not update ${id}:`, error);
                 return { status: 'failed' };
             });
             results.push(result);
         }
     } finally {
+        rowResource.cancel();
+        rowIndex.clear();
         bulkUpdating = false;
         button.disabled = false;
         button.querySelector('i')?.classList.remove('fa-spin');
@@ -1543,13 +1691,33 @@ async function updateAllInstalled(button, options = {}) {
     }
 }
 
-function scheduleEnsureUi() {
-    if (managerUiFrame !== null || !managerTask || managerTask.closed) return;
+function scheduleEnsureUi(records = []) {
+    if (!managerTask || managerTask.closed) return;
+    for (const record of records) {
+        const target = record.target?.nodeType === 1 ? record.target : record.target?.parentElement;
+        if (target?.closest(`.${BULK_BUTTON_CLASS}`)) continue;
+        // Ignore our own insertion; native removals still repair the toolbar.
+        if (!record.removedNodes?.length && record.addedNodes?.length
+            && [...record.addedNodes].every((node) => node.nodeType === 1 && node.classList.contains(BULK_BUTTON_CLASS))) continue;
+        managerMutations.push(record);
+    }
+    if (records.length && !managerMutations.length) return;
+    if (managerUiFrame !== null) return;
     managerUiFrame = requestAnimationFrame(() => {
         managerFrameResource?.release();
         managerFrameResource = null;
         managerUiFrame = null;
-        if (initialized) ensureUi();
+        const mutations = managerMutations;
+        managerMutations = [];
+        if (!initialized || !managerUiState) return;
+        if (!managerUiState.initialized) {
+            managerUiState.initialized = true;
+            ensureUi([], []);
+            for (const index of batchRowIndexes) index.clear();
+            initializeManagerIndex(managerUiState.popup, managerUiState);
+        } else {
+            processManagerMutations(mutations);
+        }
     });
     managerFrameResource = managerTask.track('animation-frame', () => {
         if (managerUiFrame !== null) cancelAnimationFrame(managerUiFrame);
@@ -1564,6 +1732,9 @@ function stopManagerSession() {
     runtimeSupervisor.cancelAll('功能界面已关闭；已发送的服务器更新可能仍会完成');
     if (managerUiFrame !== null) cancelAnimationFrame(managerUiFrame);
     managerUiFrame = null;
+    managerFrameResource = null;
+    managerMutations = [];
+    managerUiState = null;
 }
 
 // Discovery runs only after an explicit manager-open click, for at most 4s.
@@ -1579,13 +1750,29 @@ function startObserver() {
         discovery?.cancel();
         deadline?.cancel();
         const popup = manager.closest('.popup, dialog, .dialogue_popup, #dialogue_popup') ?? manager;
+        const state = managerUiState = { popup, rows: new Map(), toolbars: new Set(), initialized: false };
+        task.track('manager-index', () => {
+            state.rows.clear();
+            state.toolbars.clear();
+            state.popup = null;
+            if (managerTask === task) managerTask = null;
+            for (const index of batchRowIndexes) index.clear();
+            managerMutations = [];
+            if (managerUiState === state) managerUiState = null;
+        });
         task.listen(popup, 'close', stopManagerSession, { once: true });
         task.listen(popup, 'click', event => {
             if (event.target.closest?.('.popup-button-close, .popup-button-ok, #dialogue_popup_ok, #dialogue_popup_cancel')) stopManagerSession();
         });
-        task.observe(popup, { childList: true, subtree: true }, () => scheduleEnsureUi());
-        if (popup.parentElement) task.observe(popup.parentElement, { childList: true }, () => {
-            if (!popup.isConnected || !manager.isConnected) stopManagerSession();
+        task.observe(popup, { childList: true, subtree: true, attributes: true, attributeFilter: ['data-name'], attributeOldValue: true }, (records) => scheduleEnsureUi(records));
+        const parent = popup.parentElement;
+        if (parent) task.observe(parent, { childList: true }, () => {
+            if (popup.isConnected) return;
+            if (parent.querySelector('.extensions_info')) {
+                // A replacement dialog gets its own bounded observer session.
+                task.close();
+                startObserver();
+            } else stopManagerSession();
         });
         scheduleEnsureUi();
         return true;
@@ -1645,8 +1832,18 @@ function initialize() {
 function handleSettingsLoaded() { if (initialized) ensureUi(); }
 
 export function getDiagnostics() {
-    return { ...runtimeSupervisor.getStatus(), liveModules: runtimeModules.size,
-        liveGraphs: runtimeGraphs.size, pending: pendingApplications.size };
+    const temporary = runtimeSupervisor.getStatus();
+    const graphModules = [...runtimeGraphs.values()].reduce((total, graph) => total + (graph?.moduleCount ?? 0), 0);
+    return { ...temporary,
+        liveModules: runtimeModules.size,
+        runningNamespaces: runtimeModules.size,
+        liveGraphs: runtimeGraphs.size,
+        retainedGraphs: runtimeGraphs.size,
+        graphModules,
+        temporaryTasks: temporary.tasks,
+        temporaryResources: temporary.resources,
+        cacheClear: { ...lastCacheClear },
+        pending: pendingApplications.size };
 }
 
 export function onActivate() {

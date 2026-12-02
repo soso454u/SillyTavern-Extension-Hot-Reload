@@ -122,6 +122,16 @@ test('bounds graph size and rejects entry points outside the extension directory
     await assert.rejects(prepareModuleGraph({ ...f.options, entryUrl: 'https://other.local/x.js' }), /目录内/);
 });
 
+test('rejects per-module and cumulative UTF-8 source budgets before returning a graph', async () => {
+    const largeSingle = fixture({ 'index.js': `export const text = '${'汉'.repeat(12)}';` });
+    await assert.rejects(prepareModuleGraph({ ...largeSingle.options, maxModuleBytes: 24 }), /单个模块源码/);
+    assert.equal(largeSingle.revoked.length, largeSingle.sources.length);
+
+    const cumulative = fixture({ 'index.js': "import './child.js'; export {};", 'child.js': 'export const value = 1;' });
+    await assert.rejects(prepareModuleGraph({ ...cumulative.options, maxTotalBytes: 40 }), /累计大小/);
+    assert.equal(cumulative.revoked.length, cumulative.sources.length);
+});
+
 test('successive graph replacements and failed preparation release URL ownership without touching the live graph', async () => {
     const liveUrls = new Set();
     let id = 0, previous;
@@ -143,4 +153,24 @@ test('successive graph replacements and failed preparation release URL ownership
     assert.equal(liveUrls.size, 2);
     previous.dispose();
     assert.equal(liveUrls.size, 0);
+});
+
+
+test('source byte accounting includes surrogate pairs and replacement bytes without an encoded copy', async () => {
+    const source = "export const value = '汉é😀\uD800';";
+    const bytes = new TextEncoder().encode(source).byteLength;
+    const f = fixture({ 'index.js': source });
+    const graph = await prepareModuleGraph({ ...f.options, maxModuleBytes: bytes, maxTotalBytes: bytes });
+    assert.equal(graph.sourceBytes, bytes);
+    graph.dispose();
+    await assert.rejects(prepareModuleGraph({ ...f.options, maxModuleBytes: bytes - 1 }), /单个模块源码/);
+});
+
+test('cumulative budget failure revokes previously prepared siblings', async () => {
+    const files = { 'index.js': "import './a.js'; import './b.js';", 'a.js': 'export const a = 1;', 'b.js': 'export const b = 2;' };
+    const f = fixture(files);
+    const bytes = Object.values(files).reduce((total, value) => total + new TextEncoder().encode(value).byteLength, 0);
+    await assert.rejects(prepareModuleGraph({ ...f.options, maxTotalBytes: bytes - 1 }), /累计大小/);
+    assert.equal(f.sources.length, 1);
+    assert.equal(f.revoked.length, 1);
 });
