@@ -212,7 +212,7 @@ test('classifies safe, disabled, and forced script reloads', () => {
     });
     assert.equal(classifyScriptReload({ hasScript: true, isDisabled: true, hasCleanupHook: false, mode: HOT_RELOAD_MODE.SAFE }).reason, 'disabled');
     assert.equal(classifyScriptReload({ hasScript: true, isDisabled: false, hasCleanupHook: false, mode: HOT_RELOAD_MODE.FORCE }).reason, 'missing-cleanup');
-    assert.equal(classifyScriptReload({ hasScript: true, isDisabled: false, hasCleanupHook: false, hasManagedRuntime: true, mode: HOT_RELOAD_MODE.SAFE }).reason, 'managed');
+    assert.equal(classifyScriptReload({ hasScript: true, isDisabled: false, hasCleanupHook: false, hasManagedRuntime: true, mode: HOT_RELOAD_MODE.SAFE }).reason, 'missing-cleanup');
     assert.equal(classifyScriptReload({ hasScript: true, isDisabled: false, hasCleanupHook: false, mode: HOT_RELOAD_MODE.SAFE }).needsPageReload, true);
 });
 

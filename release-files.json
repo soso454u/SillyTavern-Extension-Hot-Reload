@@ -1,12 +1,12 @@
 {
   "schema": 1,
   "name": "sillytavern-extension-hot-reload",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "files": [
     {
       "path": "CHANGELOG.md",
-      "size": 16411,
-      "sha256": "e3f7eff37f800fd8cbda696852ef672641ae273b20e461ca83155b796ce5f7cf"
+      "size": 16689,
+      "sha256": "9b9ce66157324fbff9c430f2ee5a0a0209fb1d451e8c806b8fa32b1e83badc8c"
     },
     {
       "path": "HOT_RELOAD_PROTOCOL.md",
@@ -20,8 +20,8 @@
     },
     {
       "path": "README.md",
-      "size": 9206,
-      "sha256": "7184611f2d35d7ac30b9f4948b11123f09a2f068452e0a8b6eb0de7d28515b01"
+      "size": 9571,
+      "sha256": "8d546320d84dc79067994accdb634eb42eefc7b9919b1e441ba89193bd06b63b"
     },
     {
       "path": "VALIDATION.md",
@@ -30,18 +30,18 @@
     },
     {
       "path": "index.js",
-      "size": 77219,
-      "sha256": "46755e0d653442dd61d592296ffd4977034663f118b4a48874ed5d90a98548f9"
+      "size": 91844,
+      "sha256": "a248ef66edb38a4ad905b462a3631f26bdf19912163e6452bbb3d6497bc54db3"
     },
     {
       "path": "lib/core.js",
-      "size": 15215,
-      "sha256": "eb72fa309c596d10834a148ebed8eff38379e54b21fc618c34339c9eb39c10f5"
+      "size": 15375,
+      "sha256": "7c7bde7914ea6b89477d6ff7934629a8d14780836b004c9e60005aa0a6a815a6"
     },
     {
       "path": "lib/module-graph.js",
-      "size": 5026,
-      "sha256": "a37826ce46bd7c37617ad8f701f81d2cf8d05a29a304952853f09ed0a1f18322"
+      "size": 6653,
+      "sha256": "5a186aa1be2b6835eae34840b45764752155ed50b8555b09c53fee84ab8d1266"
     },
     {
       "path": "lib/package-installer.mjs",
@@ -56,12 +56,12 @@
     {
       "path": "manifest.json",
       "size": 488,
-      "sha256": "97d7f4de02486db5ac756884f617fd331227c892389f96f6eca89776984a01b5"
+      "sha256": "5fc2b46658a9fb1b92239f21651b6483e392eaba0f0104abd49e00377f7c4904"
     },
     {
       "path": "package.json",
       "size": 463,
-      "sha256": "424bc1cbd7d35f39c047923c23d4d7d8ee859178590cad590d68cc2c1b6fa7fe"
+      "sha256": "490049c8130b1a98c50b8ce4d02b92eb3c4127afea16322226e8037946543e8a"
     },
     {
       "path": "style.css",
@@ -69,9 +69,14 @@
       "sha256": "ef779b97fb169d791c9f90df27a68a5aeebe8543d88b6d0ea2bf952afb98457f"
     },
     {
+      "path": "test/cache-eviction.test.js",
+      "size": 4816,
+      "sha256": "c9ee9773bff60f34faab822b92627a2c2272401533fb243f103091315259a672"
+    },
+    {
       "path": "test/core.test.js",
-      "size": 10097,
-      "sha256": "53431434811fc0fad49b9e15716314cfb1ad85cc0fa754d8c7f5db15067397c0"
+      "size": 10105,
+      "sha256": "d14488a55ee23f26c732ff37305a3f375a065c4d07af22fe42d498d28d3c6f67"
     },
     {
       "path": "test/lifecycle.test.js",
@@ -80,8 +85,8 @@
     },
     {
       "path": "test/manager-ui.test.js",
-      "size": 4088,
-      "sha256": "760ec86ba81f6cf7843ff8456fdac3233c25d1d33020ec62c1fd70b1aa58d4ae"
+      "size": 8260,
+      "sha256": "44c7157d4701de133a22a6f007cd424d13fcc15c0b26febd34468b005a881899"
     },
     {
       "path": "test/manifest.test.js",
@@ -90,8 +95,8 @@
     },
     {
       "path": "test/module-graph.test.js",
-      "size": 6744,
-      "sha256": "f685b5de13ea9d8bab4122d4c8672d1e13cb4f73e3f03320c946ab0cd47e5785"
+      "size": 8575,
+      "sha256": "a673cb2cc345b5e7df0325e0e8ea958de12f49f7f647fde519bac4c232a81c14"
     },
     {
       "path": "test/package-installer.test.js",
@@ -110,8 +115,8 @@
     },
     {
       "path": "test/update-flow.test.js",
-      "size": 10220,
-      "sha256": "53b876161cf79940202d02d93d2c4ca4af7c789100dbab0f4e666facb408b749"
+      "size": 15672,
+      "sha256": "c55991cffc7f5736a42058798a88c02e3ca0598eeda43b43eafc1a4af3f122bd"
     },
     {
       "path": "tools/install.mjs",

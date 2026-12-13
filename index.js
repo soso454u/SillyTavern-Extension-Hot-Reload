@@ -33,12 +33,13 @@ import {
     stripRestartNavigationToken,
     toInternalId,
     withCacheBuster,
-} from './lib/core.js?v=2.0.0';
-import { createRuntimeSupervisor } from './lib/runtime-supervisor.js?v=2.0.0';
-import { prepareModuleGraph } from './lib/module-graph.js?v=2.0.0';
-import { isTavernHelperManifest, readTavernHelperVersion, usesStartupOnlyChatSurface } from './lib/core.js?v=2.0.0';
+} from './lib/core.js?v=2.0.1';
+import { createRuntimeSupervisor } from './lib/runtime-supervisor.js?v=2.0.1';
+import { parse } from './vendor/es-module-lexer.js';
+import { prepareModuleGraph } from './lib/module-graph.js?v=2.0.1';
+import { isTavernHelperManifest, readTavernHelperVersion, usesStartupOnlyChatSurface } from './lib/core.js?v=2.0.1';
 
-const PLUGIN_VERSION = '2.0.0';
+const PLUGIN_VERSION = '2.0.1';
 const MODULE_ID = 'extension_hot_reload';
 const LOG_PREFIX = '[Extension Hot Reload]';
 const ROOT_ID = 'extension-hot-reload-settings';
@@ -152,13 +153,13 @@ function persistSettings() {
 }
 
 async function getManifest(internalId, task) {
+    if (typeof extensionsApi.findExtension === 'function' && !extensionsApi.findExtension(internalId)) return null;
     const cached = runtimeManifests.get(internalId);
-    if (cached) return cached;
-
     if (typeof extensionsApi.getExtensionManifest === 'function') {
-        const manifest = extensionsApi.getExtensionManifest(internalId);
-        if (manifest) return manifest;
+        const hostManifest = extensionsApi.getExtensionManifest(internalId);
+        return hostManifest ? cached ?? hostManifest : null;
     }
+    if (cached) return cached;
 
     // `getExtensionManifest` was added after lifecycle hooks. SillyTavern
     // versions without that export must still be able to load this module;
@@ -205,8 +206,10 @@ function checkboxRow(label, key, help) {
 }
 
 function getInstalledUpdateTargets() {
-    return listThirdPartyIds(extensionsApi.extensionTypes, extensionsApi.extensionNames).map((id) => {
-        const manifest = runtimeManifests.get(id) ?? extensionsApi.getExtensionManifest?.(id);
+    return listThirdPartyIds(extensionsApi.extensionTypes, extensionsApi.extensionNames).flatMap((id) => {
+        const hostManifest = extensionsApi.getExtensionManifest?.(id);
+        if (!hostManifest && extensionsApi.getExtensionManifest) return [];
+        const manifest = runtimeManifests.get(id) ?? hostManifest;
         return { id, label: manifest?.display_name || id.slice('third-party/'.length) };
     }).sort((a, b) => a.label.localeCompare(b.label) || a.id.localeCompare(b.id));
 }
@@ -257,7 +260,37 @@ function makeSingleUpdateRow() {
             refreshSingleUpdateTargets();
         }
     });
-    controls.append(select, button);
+    const clear = document.createElement('button');
+    clear.type = 'button';
+    clear.className = 'menu_button';
+    clear.textContent = '清理所选插件文件缓存';
+    clear.addEventListener('click', async () => {
+        const id = select.value;
+        if (!id) return notify('info', '请先选择插件。');
+        if (select.disabled || clear.disabled) return;
+        clear.disabled = true;
+        select.disabled = true;
+        try {
+            await runAction('clear-cache', async task => {
+                const count = await evictExtensionAssetCaches(id, task);
+                task.check();
+                notify(lastCacheClear.status === '完成' ? 'success' : 'warning',
+                    `${id} 文件缓存清理${lastCacheClear.status}，删除 ${count} 项。达到模块上限时请保存现场并刷新。`);
+            });
+        } finally {
+            clear.disabled = false;
+            select.disabled = false;
+        }
+    });
+    const refresh = document.createElement('button');
+    refresh.type = 'button';
+    refresh.className = 'menu_button';
+    refresh.textContent = '保存现场并刷新（释放模块缓存）';
+    refresh.addEventListener('click', () => {
+        if (updating.size || deleting.size || bulkUpdating || clear.disabled) return notify('info', '请等待当前操作完成。');
+        void requestSeamlessRestart([], 'refresh');
+    });
+    controls.append(select, button, clear, refresh);
     row.append(label, controls);
     return row;
 }
@@ -772,7 +805,7 @@ function restoreLateMountedUi(state) {
         restoreTask = null;
         sessionStorage.removeItem(RESTART_STATE_KEY);
         const names = Array.isArray(state.updatedExtensions) ? state.updatedExtensions.join('、') : '';
-        const actionText = state.action === 'delete' ? '已删除' : '已更新';
+        const actionText = state.action === 'refresh' ? '已重新载入' : state.action === 'delete' ? '已删除' : '已更新';
         const message = fullyRestored
             ? `${names || '扩展'} ${actionText}，输入内容和界面位置已恢复。`
             : `${names || '扩展'} ${actionText}，输入内容已恢复；为避免打断操作，已停止继续调整迟到的界面位置。`;
@@ -910,6 +943,10 @@ function showRestartOverlay(updatedExtensions, action = 'update') {
     title.textContent = `扩展已${actionText}，正在无感重启…`;
     const detail = document.createElement('span');
     detail.textContent = `${updatedExtensions.filter(Boolean).join('、') || '目标扩展'} 的运行环境即将重新载入，输入内容和聊天位置会自动恢复。`;
+    if (action === 'refresh') {
+        title.textContent = '正在刷新页面并释放模块缓存…';
+        detail.textContent = '刷新后将恢复输入内容和聊天位置。';
+    }
     card.append(spinner, title, detail);
     overlay.append(card);
     document.body.append(overlay);
@@ -917,7 +954,7 @@ function showRestartOverlay(updatedExtensions, action = 'update') {
 
 async function requestSeamlessRestart(updatedExtensions, action = 'update') {
     if (action === 'update' && settings.mode === HOT_RELOAD_MODE.FORCE) return;
-    if (!settings.seamlessFallback || restartPending) return;
+    if ((action !== 'refresh' && !settings.seamlessFallback) || restartPending) return;
     restartPending = true;
     const task = runtimeSupervisor.start('restart');
     let resume;
@@ -963,20 +1000,42 @@ async function importExtensionModule(internalId, manifest, token = '', task) {
         return null;
     }
     const baseUrl = buildAssetUrl(internalId, manifest.js);
-    const url = token ? withCacheBuster(baseUrl, token) : baseUrl;
+    // The host can skip enabled extensions when dependencies are missing.
+    // Reuse the exact module URL, including any host query, or skip the probe.
+    let url = token ? withCacheBuster(baseUrl, token) : baseUrl;
+    if (!token) {
+        const matches = [...document.scripts].filter(script => script.type === 'module' && script.src
+            && new URL(script.src).origin === location.origin && isSameAsset(script.src, baseUrl));
+        if (matches.length !== 1) return null;
+        url = matches[0].src;
+    }
     return task.race(import(url), ASSET_REQUEST_TIMEOUT, 'Extension module import timed out.');
 }
 
+function validateEntryHooks(manifest, exports) {
+    const names = new Set(exports.map(item => item.n));
+    const hooks = manifest.hooks;
+    const cleanup = ['hot_reload', 'unload', 'disable'].some(key =>
+        names.has(hooks[key]) && ![hooks.clean, hooks.delete].includes(hooks[key]));
+    if (!cleanup || ['activate', 'update'].some(key => hooks[key] && !names.has(hooks[key]))) {
+        throw new Error('无法确认新版入口导出了所需的生命周期钩子，请刷新。');
+    }
+}
+
+let blobSupported = false;
 async function prepareFreshGraph(internalId, manifest, token, task) {
-    // Check blob-module CSP support before touching the running extension.
-    const probeUrl = URL.createObjectURL(new Blob(['export {};'], { type: 'text/javascript' }));
-    try {
-        await task.race(import(probeUrl), ASSET_REQUEST_TIMEOUT, 'Blob 模块能力检测超时。');
-    } finally {
-        URL.revokeObjectURL(probeUrl);
+    if (!blobSupported) {
+        const probeUrl = URL.createObjectURL(new Blob(['export {};'], { type: 'text/javascript' }));
+        try {
+            await task.race(import(probeUrl), ASSET_REQUEST_TIMEOUT, 'Blob 模块能力检测超时。');
+            blobSupported = true;
+        } finally {
+            URL.revokeObjectURL(probeUrl);
+        }
     }
     const rootUrl = new URL('./', new URL(buildAssetUrl(internalId, 'manifest.json'), location.origin));
     return prepareModuleGraph({
+        validateEntry: exports => validateEntryHooks(manifest, exports),
         entryUrl: new URL(buildAssetUrl(internalId, manifest.js), location.origin),
         rootUrl,
         token,
@@ -994,12 +1053,12 @@ function promiseWithTimeout(promise, milliseconds, message, task) {
 async function invokeManifestHook(moduleNamespace, manifest, hookName, context, task) {
     task.check();
     const exportName = manifest?.hooks?.[hookName];
-    const fn = typeof exportName === 'string' ? moduleNamespace?.[exportName] : undefined;
+    const fn = typeof exportName === 'string' && Object.hasOwn(moduleNamespace ?? {}, exportName) ? moduleNamespace[exportName] : undefined;
     if (typeof fn !== 'function') {
         return false;
     }
-    await promiseWithTimeout(Promise.resolve(fn(context)), 5000, `${hookName} hook timed out.`, task);
-    return true;
+    const result = await promiseWithTimeout(Promise.resolve(fn(context)), 5000, `${hookName} hook timed out.`, task);
+    return result !== false;
 }
 
 async function fetchFreshManifest(internalId, token, task) {
@@ -1011,7 +1070,7 @@ async function fetchFreshManifest(internalId, token, task) {
     });
 }
 
-async function evictExtensionAssetCaches(internalId) {
+async function evictExtensionAssetCaches(internalId, task) {
     const started = performance.now();
     if (!('caches' in globalThis)) {
         lastCacheClear = { durationMs: Math.round(performance.now() - started), cacheCount: 0, scannedEntries: 0, deleted: 0, status: 'Cache Storage 不可用' };
@@ -1031,11 +1090,13 @@ async function evictExtensionAssetCaches(internalId) {
         // Cache Storage has no prefix lookup. Scan one cache at a time and
         // delete serially to bound retained request arrays and promise work.
         for (const cacheName of cacheNames) {
+            if (task?.signal.aborted) break;
             try {
                 const cache = await caches.open(cacheName);
                 const requests = await cache.keys();
                 scannedEntries += requests.length;
                 for (const request of requests) {
+                    if (task?.signal.aborted) break;
                     if (!request.url.startsWith(urlPrefix)) continue;
                     try { if (await cache.delete(request)) deleted++; }
                     catch (error) {
@@ -1071,6 +1132,7 @@ async function fetchExtensionEntrySource(internalId, manifest, token = '', task)
 
 async function inspectExtensionEntry(internalId, manifest, token = '', task) {
     const inspection = await fetchExtensionEntrySource(internalId, manifest, token, task);
+    if (inspection.entryUrl) validateEntryHooks(manifest, parse(inspection.source)[1]);
     if (!inspection.entryUrl) return { source: '', localDependencies: [], risks: [] };
     return {
         source: inspection.source,
@@ -1167,7 +1229,7 @@ async function confirmAndDelete(rawId, button, task) {
     const isGlobal = resolveExtensionType(extensionsApi.extensionTypes, externalId) === 'global';
     let oldModule = null;
     const hasDeleteHook = typeof manifest?.hooks?.delete === 'string' && manifest.hooks.delete.length > 0;
-    const needsHookModule = !isDisabled && (hasDeleteHook || shouldClean || Boolean(manifest.hooks));
+    const needsHookModule = !pendingApplications.get(internalId)?.runtimeTouched && !isDisabled && (hasDeleteHook || shouldClean || Boolean(manifest.hooks));
     if (needsHookModule && manifest.js) {
         try {
             oldModule = await importExtensionModule(internalId, manifest, '', task);
@@ -1216,12 +1278,12 @@ async function confirmAndDelete(rawId, button, task) {
                 runtimeDisposed = true;
             } else {
                 try {
-                    await promiseWithTimeout(
+                    const stopped = await promiseWithTimeout(
                         Promise.resolve(cleanupHook.fn(hookContext)),
                         5000,
                         `${cleanupHook.name} hook timed out.`, task,
                     );
-                    runtimeDisposed = true;
+                    runtimeDisposed = stopped !== false;
                 } catch (hookError) {
                     console.error(LOG_PREFIX, `Runtime cleanup hook failed for ${externalId}:`, hookError);
                 }
@@ -1253,7 +1315,7 @@ async function confirmAndDelete(rawId, button, task) {
         }
     } catch (error) {
         console.error(LOG_PREFIX, `Failed to delete ${externalId}:`, error);
-        if (!repositoryDeleted && disposalAttempted && !isDisabled && oldModule && !task.signal.aborted) {
+        if (!repositoryDeleted && disposalAttempted && runtimeDisposed && !isDisabled && oldModule && !task.signal.aborted) {
             try {
                 await invokeManifestHook(oldModule, manifest, 'activate', { ...hookContext, reason: 'extension-delete-rollback' }, task);
             } catch (rollbackError) {
@@ -1391,19 +1453,26 @@ async function updateOne(rawId, button = null, options = {}) {
         if (!oldManifest) throw new Error(`找不到 ${externalId} 的 manifest。`);
         runtimeManifests.set(internalId, oldManifest);
         const isGlobal = resolveExtensionType(extensionsApi.extensionTypes, externalId) === 'global';
-        const isDisabled = extension_settings.disabledExtensions?.includes(internalId) ?? false;
+        const isDisabled = extension_settings.disabledExtensions?.includes(internalId) || extensionsApi.findExtension?.(internalId)?.enabled === false;
         const isHelper = isTavernHelperManifest(oldManifest);
         // No need to import the old entry when there is no hook to call.
-        const hasOldRuntimeHook = ['hot_reload', 'unload', 'disable', 'update'].some((key) => typeof oldManifest.hooks?.[key] === 'string');
-        const oldModule = internalId !== SELF_ID && !isDisabled && oldManifest.js && hasOldRuntimeHook
-            ? await importExtensionModule(internalId, oldManifest, '', task)
-            : null;
+        const hasOldRuntimeHook = ['hot_reload', 'unload', 'disable'].some(key =>
+            typeof oldManifest.hooks?.[key] === 'string' && oldManifest.hooks[key].trim());
+        let oldModule = null;
+        if (internalId !== SELF_ID && !isDisabled && oldManifest.js && hasOldRuntimeHook
+            && (reloadCounts.get(internalId) ?? 0) < MAX_HOT_RELOADS) {
+            try {
+                oldModule = await importExtensionModule(internalId, oldManifest, '', task);
+            } catch (error) {
+                task.check();
+                console.warn(LOG_PREFIX, '无法确认当前实例，保留至刷新', error);
+            }
+        }
         const cleanupHook = oldModule ? findCleanupHook(oldManifest, oldModule) : null;
         let policy = classifyScriptReload({
             hasScript: Boolean(oldManifest.js),
             isDisabled,
             hasCleanupHook: Boolean(cleanupHook),
-            hasManagedRuntime: false,
             mode: forceReload ? HOT_RELOAD_MODE.FORCE : HOT_RELOAD_MODE.SAFE,
         });
 
@@ -1429,11 +1498,11 @@ async function updateOne(rawId, button = null, options = {}) {
         repositoryUpdated = true;
         pendingApplications.set(internalId, { runtimeTouched: false });
 
-        await evictExtensionAssetCaches(internalId);
+        await evictExtensionAssetCaches(internalId, task);
         newManifest ??= await fetchFreshManifest(internalId, token, task);
         updateVerified = true;
         const manifestStructureChanges = findManifestStructureChanges(oldManifest, newManifest);
-        if (internalId === SELF_ID || (reloadCounts.get(internalId) ?? 0) >= MAX_HOT_RELOADS) {
+        if (internalId === SELF_ID || (!isDisabled && (reloadCounts.get(internalId) ?? 0) >= MAX_HOT_RELOADS)) {
             policy = { reloadScript: false, needsPageReload: true, reason: internalId === SELF_ID ? 'self-update' : 'module-budget' };
         } else if (!isDisabled && usesStartupOnlyChatSurface(globalThis.__TAURITAVERN__, oldManifest, newManifest)) {
             policy = { reloadScript: false, needsPageReload: true, reason: 'startup-only-chat-surface' };
@@ -1441,7 +1510,7 @@ async function updateOne(rawId, button = null, options = {}) {
             policy = { reloadScript: false, needsPageReload: true, reason: 'manifest-structure-changed' };
             log('Manifest structure changes require a seamless restart', { externalId, manifestStructureChanges });
         }
-        if (!isDisabled && policy.reloadScript && !forceReload) {
+        if (policy.reloadScript && (!forceReload || hasSelfManagedModules(newManifest))) {
             try {
                 const inspection = await inspectExtensionEntry(internalId, newManifest, token, task);
                 const localDependencies = inspection.localDependencies;
@@ -1474,13 +1543,18 @@ async function updateOne(rawId, button = null, options = {}) {
         let styleReloaded = false;
         if (policy.reloadScript) {
             task.check();
+            if (extension_settings.disabledExtensions?.includes(internalId)
+                || (extensionsApi.findExtension && !extensionsApi.findExtension(internalId)?.enabled)) {
+                throw new Error('扩展启用状态已变化，请刷新。');
+            }
             if (cleanupHook) {
                 runtimeTouched = true;
-                await promiseWithTimeout(
+                const stopped = await promiseWithTimeout(
                     Promise.resolve(cleanupHook.fn(hookContext)),
                     5000,
                     `${cleanupHook.name} hook timed out.`, task,
                 );
+                if (stopped === false) throw new Error('扩展拒绝卸载。');
             }
             task.check();
             try {
@@ -1488,8 +1562,13 @@ async function updateOne(rawId, button = null, options = {}) {
                 const newModule = freshGraph
                     ? await promiseWithTimeout(import(freshGraph.entryUrl), ASSET_REQUEST_TIMEOUT, '新版模块加载超时。', task)
                     : await importExtensionModule(internalId, newManifest, token, task);
-                await invokeManifestHook(newModule, newManifest, 'update', hookContext, task);
-                await invokeManifestHook(newModule, newManifest, 'activate', hookContext, task);
+                task.check();
+                if (!findCleanupHook(newManifest, newModule)) throw new Error('新版缺少可用的清理钩子。');
+                for (const hook of ['update', 'activate']) {
+                    if (newManifest.hooks?.[hook] && !await invokeManifestHook(newModule, newManifest, hook, hookContext, task)) {
+                        throw new Error(`新版 ${hook} 钩子不可用或拒绝执行。`);
+                    }
+                }
                 task.check();
                 reloadCounts.set(internalId, (reloadCounts.get(internalId) ?? 0) + 1);
                 runtimeModules.set(internalId, newModule);
@@ -1506,9 +1585,6 @@ async function updateOne(rawId, button = null, options = {}) {
                 // an old runtime while timed-out code may still be executing.
                 throw error;
             }
-        } else if (oldModule && !policy.needsPageReload) {
-            runtimeTouched = true;
-            await invokeManifestHook(oldModule, oldManifest, 'update', hookContext, task);
         }
 
         if (!isDisabled && !policy.needsPageReload && settings.reloadStyles && (oldManifest.css || newManifest.css)) {
@@ -1534,13 +1610,13 @@ async function updateOne(rawId, button = null, options = {}) {
             status = 'needs-page-reload';
             const reloadReason = {
                 'self-update': '更新器自身升级需要刷新以释放旧版运行环境',
-                'module-budget': '当前页面已达到模块换新上限，需要刷新释放浏览器模块缓存',
+                'module-budget': '当前页面已达到模块换新上限，请在扩展热更新设置中点“保存现场并刷新”释放模块缓存',
                 'startup-only-chat-surface': 'TauriTavern 托管聊天渲染只允许在页面启动时注册，不能在当前页面替换',
                 'multi-file-module': '检测到本地子模块，为避免浏览器复用旧模块缓存',
                 'module-inspection-failed': '无法确认本地子模块是否全部换新',
                 'manifest-structure-changed': 'manifest 运行结构已变化，需要让 SillyTavern 重建扩展状态',
                 'managed-source-risk': '新版脚本包含无法可靠回收的运行时操作',
-            }[policy.reason] ?? '脚本没有清理钩子';
+            }[policy.reason] ?? '无法确认运行中的脚本有可用的清理钩子';
             message = settings.seamlessFallback && allowAutoRestart
                 ? `${newManifest.display_name ?? externalId} 的文件${styleReloaded ? '和样式' : ''}已更新；${reloadReason}，将自动无感重启以安全应用。`
                 : `${newManifest.display_name ?? externalId} 的文件${styleReloaded ? '和样式' : ''}已更新；${reloadReason}。当前页面保持不变，需手动刷新后完整应用。`;

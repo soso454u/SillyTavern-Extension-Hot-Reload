@@ -1,4 +1,4 @@
-# Extension Hot Reload / 扩展热更新 2.0.0
+# Extension Hot Reload / 扩展热更新 2.0.1
 
 用于 SillyTavern 的按需扩展更新器。启用后默认空闲；点击更新或打开扩展管理器时才创建临时任务，结束或取消后恢复空闲。
 
@@ -23,29 +23,29 @@ https://github.com/soso454u/SillyTavern-Extension-Hot-Reload
 
 ### 正常 Git 安装
 
-已有有效 HEAD、无本地程序修改时，可从旧版单独更新入口或 SillyTavern 原生更新按钮获取本仓库的 2.0.0。原生后端仍负责 Git 更新，会删除新版不再跟踪的程序文件。升级完成后**完整刷新一次页面**，释放旧版已安装的全局补丁；不要在 1.x 页面的旧运行环境中直接运行 2.0。
+已有有效 HEAD、无本地程序修改时，可从旧版单独更新入口或 SillyTavern 原生更新按钮获取本仓库的 2.0.1。原生后端仍负责 Git 更新，会删除新版不再跟踪的程序文件。升级完成后**完整刷新一次页面**，释放旧版已安装的全局补丁；不要在 1.x 页面的旧运行环境中直接运行 2.0。
 
-旧面板在刷新前仍可能显示旧版本，这是运行中实例的版本，不表示磁盘覆盖失败。新页面右下角应显示 `v2.0.0`。
+旧面板在刷新前仍可能显示旧版本，这是运行中实例的版本，不表示磁盘覆盖失败。新页面右下角应显示 `v2.0.1`。
 
 ### ZIP、Android / Termux 或无有效 Git HEAD
 
 SillyTavern 原生 `/api/extensions/update` 依赖 Git HEAD，`/version` 对无 HEAD 目录甚至会返回“已是最新”。浏览器扩展无权替换服务器文件，也无法修改已经在运行的 1.8.1 后端。因此这类旧安装需要**一次手动运行覆盖安装工具**，不能承诺旧下载图标会自动完成迁移。不要反复点击、删除重装，或执行 `git reset --hard` / `git clean -fd`。
 
-1. 下载 2.0.0 完整源码包或本项目提供的完整安装包，解压到独立临时目录；不要直接解压进旧插件目录。
+1. 下载 2.0.1 完整源码包或本项目提供的完整安装包，解压到独立临时目录；不要直接解压进旧插件目录。
 2. 停止 SillyTavern。确认旧插件的实际安装路径；保留原目录和用户数据。
 3. 使用解压包内的 Node 工具覆盖原目录（Node.js ≥ 18）：
 
 ```sh
-node "/path/to/unpacked-2.0.0/tools/install.mjs" \
-  --source "/path/to/unpacked-2.0.0" \
+node "/path/to/unpacked-2.0.1/tools/install.mjs" \
+  --source "/path/to/unpacked-2.0.1" \
   --target "/path/to/SillyTavern/public/scripts/extensions/third-party/SillyTavern-Extension-Hot-Reload"
 ```
 
 Termux 示例，`$HOME` 仅表示你的实际安装位置，请按实际目录替换：
 
 ```sh
-node "$HOME/unpacked-2.0.0/tools/install.mjs" \
-  --source "$HOME/unpacked-2.0.0" \
+node "$HOME/unpacked-2.0.1/tools/install.mjs" \
+  --source "$HOME/unpacked-2.0.1" \
   --target "$HOME/SillyTavern/public/scripts/extensions/third-party/SillyTavern-Extension-Hot-Reload"
 ```
 
@@ -76,13 +76,15 @@ node "/actual/plugin/path/tools/install.mjs" --target "/actual/plugin/path"
 下载、完整性检查或预检失败时，旧程序不变。写入/校验失败时恢复本次受影响的程序文件，随后清理暂存。并发安装被锁阻止。进程被强制终止时，临时事务可能保留；停止酒馆并执行以下命令，恢复未提交事务或清理已成功提交事务，再重新安装：
 
 ```sh
-node "/path/to/unpacked-2.0.0/tools/install.mjs" --target "/actual/plugin/path" --recover
+node "/path/to/unpacked-2.0.1/tools/install.mjs" --target "/actual/plugin/path" --recover
 ```
 
 如果权限/存储故障使回滚也失败，工具会明确报告恢复目录并保留恢复材料，不会假装成功或删除唯一可恢复副本。成功及正常回滚后不留下长期备份、版本副本或重复插件目录。
 
 ## 使用与生命周期
 
+- 选择插件后可点“清理所选插件文件缓存”，只清理该目录的 Cache Storage。更新确认文件有变化后，也会在读取新资源前自动清理。
+- 达到模块换新上限时，文件已经更新。点击“保存现场并刷新”即可释放页面模块缓存并应用新版，无需再次下载。生成中会等到生成结束。
 - 单独更新：在设置抽屉选择已安装的第三方扩展，点击“不刷新更新”。
 - 批量更新：主动打开扩展管理器后显示“更新全部（不刷新）”。串行处理，关闭管理器或取消操作时停止后续队列。
 - 原生按钮接管：保留单独更新、全部更新和删除入口，可在本插件设置中关闭。

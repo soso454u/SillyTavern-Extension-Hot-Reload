@@ -22,14 +22,14 @@ function fixture(overrides = {}) {
         getManifest: async () => context.runtimeManifests.get('third-party/Demo') ?? oldManifest,
         importExtensionModule: async (_id, manifest, token) => {
             calls.push(['import', token]);
-            return token ? { version: 2 } : { version: 1, cleanup() { calls.push(['cleanup']); } };
+            return token ? { version: 2, cleanup() {} } : { version: 1, cleanup() { calls.push(['cleanup']); } };
         },
         updateRepository: async () => ({ isUpToDate: false, shortCommitHash: 'abc' }),
         evictExtensionAssetCaches: async () => {}, fetchFreshManifest: async () => nextManifest,
         inspectExtensionEntry: async () => ({ risks: [], localDependencies: ['./child.js'] }),
         prepareFreshGraph: async () => { calls.push(['prepare']); return null; },
         promiseWithTimeout: async promise => promise,
-        invokeManifestHook: async (module, _manifest, hook) => { calls.push(['hook', module.version, hook]); },
+        invokeManifestHook: async (module, _manifest, hook) => { calls.push(['hook', module.version, hook]); return true; },
         runAction: (label, callback) => supervisor.run(label, callback), updateManagerRow() {},
         ...overrides,
     };
@@ -38,7 +38,7 @@ function fixture(overrides = {}) {
 }
 const helper = { version: '4.11.3', display_name: '酒馆助手', js: 'dist/index.js',
     homePage: 'https://github.com/N0VI028/JS-Slash-Runner', hooks: { activate: 'activateTauriTavernChatSurface' } };
-const hooks = { hot_reload: 'cleanup' };
+const hooks = { hot_reload: 'cleanup', activate: 'start', update: 'upgrade' };
 function withHooks(extra = {}) {
     return fixture({ getManifest: async () => ({ js: 'index.js', version: '1', hooks }),
         fetchFreshManifest: async () => ({ js: 'index.js', version: '2', hooks }), ...extra });
@@ -207,4 +207,56 @@ test('on-demand diagnostics distinguish runtime namespaces, graph modules and te
     assert.equal(diagnostics.temporaryResources, 0);
     diagnostics.cacheClear.deleted = 999;
     assert.equal(cacheClear.deleted, 3);
+});
+
+test('update-only and unconfirmed runtimes leave the current instance alone', async () => {
+    const onlyUpdate = { js: 'index.js', hooks: { update: 'upgrade' } };
+    const f = fixture({ getManifest: async () => onlyUpdate, fetchFreshManifest: async () => onlyUpdate });
+    assert.equal((await f.update('Demo')).status, 'needs-page-reload');
+    assert.ok(!f.calls.some(([name]) => name === 'import'));
+    for (const module of [null, {}, { cleanup: 1 }, { cleanup: () => false }]) {
+        let fresh = 0;
+        const g = withHooks({ importExtensionModule: async (_, __, token) => {
+            if (token) fresh++;
+            return module;
+        } });
+        assert.equal((await g.update('Demo')).status, 'needs-page-reload');
+        assert.equal(fresh, 0);
+    }
+});
+
+test('host inventory excludes ghost manifests and legacy hosts can fetch directly', async () => {
+    const code = source.slice(source.indexOf('async function getManifest('), source.indexOf('\n}', source.indexOf('async function getManifest(')) + 2);
+    let reads = 0;
+    const extensionsApi = { getExtensionManifest: () => null };
+    const get = vm.runInNewContext('(' + code + ')', { extensionsApi, runtimeManifests: new Map(),
+        fetchFreshManifest: async () => ({ version: ++reads }) });
+    assert.equal(await get('third-party/Demo'), null);
+    assert.equal(reads, 0);
+    delete extensionsApi.getExtensionManifest;
+    assert.equal((await get('third-party/Demo')).version, 1);
+});
+
+test('missing or ambiguous module scripts never trigger a speculative import', async () => {
+    const start = source.indexOf('async function importExtensionModule(');
+    const code = source.slice(start, source.indexOf('\n}', start) + 2);
+    const script = { type: 'module', src: 'https://local/scripts/extensions/third-party/Demo/index.js?v=1' };
+    for (const scripts of [[], [script, script]]) {
+        const load = vm.runInNewContext('(' + code + ')', { ...core, URL, runtimeModules: new Map(),
+            document: { scripts }, location: { origin: 'https://local' } });
+        assert.equal(await load('third-party/Demo', { js: 'index.js' }, '', { check() {} }), null);
+    }
+});
+
+test('new entry missing cleanup is rejected before creating a module URL', async () => {
+    const { prepareModuleGraph } = await import('../lib/module-graph.js');
+    const start = source.indexOf('function validateEntryHooks(');
+    const check = vm.runInNewContext('(' + source.slice(start, source.indexOf('\n}', start) + 2) + ')');
+    const rootUrl = 'https://local/Demo/';
+    await assert.rejects(prepareModuleGraph({
+        rootUrl, entryUrl: rootUrl + 'index.js', token: 'v2',
+        fetchSource: async () => 'export function start() {} export function upgrade() {}',
+        validateEntry: exports => check({ hooks }, exports),
+        createUrl: () => assert.fail('unexpected module URL'),
+    }), /生命周期/);
 });
