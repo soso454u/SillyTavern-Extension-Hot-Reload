@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "name": "sillytavern-extension-hot-reload",
-  "version": "2.0.1",
+  "version": "2.0.2",
   "files": [
     {
       "path": "CHANGELOG.md",
@@ -30,8 +30,8 @@
     },
     {
       "path": "index.js",
-      "size": 91844,
-      "sha256": "a248ef66edb38a4ad905b462a3631f26bdf19912163e6452bbb3d6497bc54db3"
+      "size": 92084,
+      "sha256": "83f2bcb2133ef73d712581a9fcc880f835dafc2d03baf260664ff3411b11ede0"
     },
     {
       "path": "lib/core.js",
@@ -56,12 +56,12 @@
     {
       "path": "manifest.json",
       "size": 488,
-      "sha256": "5fc2b46658a9fb1b92239f21651b6483e392eaba0f0104abd49e00377f7c4904"
+      "sha256": "952a310b84d216dd2d5a0b607b73d010837844010536f5cd9fe4b93b1b517b76"
     },
     {
       "path": "package.json",
       "size": 463,
-      "sha256": "490049c8130b1a98c50b8ce4d02b92eb3c4127afea16322226e8037946543e8a"
+      "sha256": "c74027f9a80c5add649dcbabf0b1f995f81102756a8023f7523aff7a9f755fdc"
     },
     {
       "path": "style.css",
@@ -115,8 +115,8 @@
     },
     {
       "path": "test/update-flow.test.js",
-      "size": 15672,
-      "sha256": "c55991cffc7f5736a42058798a88c02e3ca0598eeda43b43eafc1a4af3f122bd"
+      "size": 16748,
+      "sha256": "1f36d46c74726b527da2ccc2bb3ed83cebc50adf7b53ea0da334bf81f15c96b7"
     },
     {
       "path": "tools/install.mjs",

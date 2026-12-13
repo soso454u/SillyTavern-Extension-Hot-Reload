@@ -33,13 +33,13 @@ import {
     stripRestartNavigationToken,
     toInternalId,
     withCacheBuster,
-} from './lib/core.js?v=2.0.1';
-import { createRuntimeSupervisor } from './lib/runtime-supervisor.js?v=2.0.1';
+} from './lib/core.js?v=2.0.2';
+import { createRuntimeSupervisor } from './lib/runtime-supervisor.js?v=2.0.2';
 import { parse } from './vendor/es-module-lexer.js';
-import { prepareModuleGraph } from './lib/module-graph.js?v=2.0.1';
-import { isTavernHelperManifest, readTavernHelperVersion, usesStartupOnlyChatSurface } from './lib/core.js?v=2.0.1';
+import { prepareModuleGraph } from './lib/module-graph.js?v=2.0.2';
+import { isTavernHelperManifest, readTavernHelperVersion, usesStartupOnlyChatSurface } from './lib/core.js?v=2.0.2';
 
-const PLUGIN_VERSION = '2.0.1';
+const PLUGIN_VERSION = '2.0.2';
 const MODULE_ID = 'extension_hot_reload';
 const LOG_PREFIX = '[Extension Hot Reload]';
 const ROOT_ID = 'extension-hot-reload-settings';
@@ -1542,11 +1542,15 @@ async function updateOne(rawId, button = null, options = {}) {
         let scriptReloaded = false;
         let styleReloaded = false;
         if (policy.reloadScript) {
-            task.check();
-            if (extension_settings.disabledExtensions?.includes(internalId)
-                || (extensionsApi.findExtension && !extensionsApi.findExtension(internalId)?.enabled)) {
-                throw new Error('扩展启用状态已变化，请刷新。');
-            }
+            // The native manager can disable an extension during any awaited hook.
+            const checkEnabled = () => {
+                task.check();
+                if (extension_settings.disabledExtensions?.includes(internalId)
+                    || (extensionsApi.findExtension && !extensionsApi.findExtension(internalId)?.enabled)) {
+                    throw new Error('扩展启用状态已变化，已停止热激活。');
+                }
+            };
+            checkEnabled();
             if (cleanupHook) {
                 runtimeTouched = true;
                 const stopped = await promiseWithTimeout(
@@ -1556,20 +1560,21 @@ async function updateOne(rawId, button = null, options = {}) {
                 );
                 if (stopped === false) throw new Error('扩展拒绝卸载。');
             }
-            task.check();
+            checkEnabled();
             try {
                 runtimeTouched = true;
                 const newModule = freshGraph
                     ? await promiseWithTimeout(import(freshGraph.entryUrl), ASSET_REQUEST_TIMEOUT, '新版模块加载超时。', task)
                     : await importExtensionModule(internalId, newManifest, token, task);
-                task.check();
                 if (!findCleanupHook(newManifest, newModule)) throw new Error('新版缺少可用的清理钩子。');
                 for (const hook of ['update', 'activate']) {
-                    if (newManifest.hooks?.[hook] && !await invokeManifestHook(newModule, newManifest, hook, hookContext, task)) {
+                    if (!newManifest.hooks?.[hook]) continue;
+                    checkEnabled();
+                    if (!await invokeManifestHook(newModule, newManifest, hook, hookContext, task)) {
                         throw new Error(`新版 ${hook} 钩子不可用或拒绝执行。`);
                     }
                 }
-                task.check();
+                checkEnabled();
                 reloadCounts.set(internalId, (reloadCounts.get(internalId) ?? 0) + 1);
                 runtimeModules.set(internalId, newModule);
                 runtimeGraphs.get(internalId)?.dispose();

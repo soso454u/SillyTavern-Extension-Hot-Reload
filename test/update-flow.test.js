@@ -260,3 +260,27 @@ test('new entry missing cleanup is rejected before creating a module URL', async
         createUrl: () => assert.fail('unexpected module URL'),
     }), /生命周期/);
 });
+
+test('native disable during cleanup or update prevents the next activation stage', async () => {
+    for (const stage of ['cleanup', 'update']) {
+        const events = [];
+        const state = { disabledExtensions: [] };
+        const stop = async name => {
+            events.push(name);
+            await Promise.resolve();
+            if (stage === name) state.disabledExtensions.push('third-party/Demo');
+        };
+        const f = withHooks({
+            extension_settings: state,
+            importExtensionModule: async (_id, _manifest, token) => {
+                if (token) events.push('import');
+                return { cleanup: () => stop('cleanup') };
+            },
+            invokeManifestHook: async (_module, _manifest, hook) => { await stop(hook); return true; },
+        });
+        const result = await f.update('Demo');
+        assert.equal(result.status, 'needs-page-reload');
+        assert.deepEqual(events, stage === 'cleanup' ? ['cleanup'] : ['cleanup', 'import', 'update']);
+        assert.equal(f.context.runtimeModules.size, 0);
+    }
+});
