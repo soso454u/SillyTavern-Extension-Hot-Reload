@@ -33,13 +33,13 @@ import {
     stripRestartNavigationToken,
     toInternalId,
     withCacheBuster,
-} from './lib/core.js?v=2.0.2';
-import { createRuntimeSupervisor } from './lib/runtime-supervisor.js?v=2.0.2';
+} from './lib/core.js?v=2.0.3';
+import { createRuntimeSupervisor } from './lib/runtime-supervisor.js?v=2.0.3';
 import { parse } from './vendor/es-module-lexer.js';
-import { prepareModuleGraph } from './lib/module-graph.js?v=2.0.2';
-import { isTavernHelperManifest, readTavernHelperVersion, usesStartupOnlyChatSurface } from './lib/core.js?v=2.0.2';
+import { prepareModuleGraph } from './lib/module-graph.js?v=2.0.3';
+import { isTavernHelperManifest, readTavernHelperVersion, usesStartupOnlyChatSurface } from './lib/core.js?v=2.0.3';
 
-const PLUGIN_VERSION = '2.0.2';
+const PLUGIN_VERSION = '2.0.3';
 const MODULE_ID = 'extension_hot_reload';
 const LOG_PREFIX = '[Extension Hot Reload]';
 const ROOT_ID = 'extension-hot-reload-settings';
@@ -594,7 +594,7 @@ function captureUpdateClick(event) {
         ? findActionButton(event, '.extensions_info .extension_block .btn_delete')
         : null;
     const button = updateButton ?? updateAllButton ?? deleteButton;
-    if (!button || button.disabled || button.classList.contains('displayNone')) return;
+    if (!button || button.classList.contains('displayNone')) return;
     // Let the host delete this updater. Calling our own cleanup inside the
     // deletion task would cancel the task that is about to delete the files.
     if (deleteButton) {
@@ -605,6 +605,8 @@ function captureUpdateClick(event) {
     event.preventDefault();
     event.stopPropagation();
     event.stopImmediatePropagation();
+    // A tap on the icon inside a disabled button can still reach delegated handlers.
+    if (button.disabled) return;
     if (updateAllButton) {
         void updateAllInstalled(button, { enabledOnly: bulkUpdateScope(button) === 'enabled' });
         return;
@@ -1145,29 +1147,71 @@ async function inspectExtensionEntry(internalId, manifest, token = '', task) {
     };
 }
 
-async function updateRepository(externalId, isGlobal, task) {
-    return task.fetch('/api/extensions/update', {
-        method: 'POST', headers: getRequestHeaders(),
-        body: JSON.stringify({ extensionName: externalId, global: isGlobal }),
-    }, async response => {
-        if (!response.ok) {
-            const message = await response.text();
+// TT shares one non-blocking mutation permit across all extension directories.
+let tauriWriteTail = Promise.resolve();
+
+function tauriWriteFailure(action, message) {
+    if (/Another local mutation is already running/i.test(message)) {
+        return { delays: [500, 1000, 2000, 4000], hint: 'TauriTavern 正在写入其他数据，请等更新或同步结束后重试。' };
+    }
+    if (action !== 'update') return null;
+    if (/['"]?shallow['"]? file could not be locked|\bshallow\.lock\b.*(?:exists|locked)/i.test(message)) {
+        return { delays: [1000, 2000], hint: 'Git 无法锁定该扩展的 shallow 文件。请等其他更新结束后重试。若仍失败，请重启 TT 并检查该扩展的仓库。' };
+    }
+    if (/Failed to prepare Git fetch:.*IO error occurred when talking to the server/i.test(message)) {
+        return { delays: [1500], hint: 'TT 拉取更新时无法连接 Git 服务器，请检查网络或代理后重试。' };
+    }
+    return null;
+}
+
+function writeRepository(action, externalId, isGlobal, task) {
+    const tauri = Boolean(globalThis.__TAURITAVERN__);
+    async function send() {
+        const deadline = Date.now() + REPOSITORY_REQUEST_TIMEOUT;
+        for (let attempt = 0; ; attempt++) {
+            task.check();
+            const remaining = deadline - Date.now();
+            if (remaining <= 0) throw new Error('Request timed out');
+            const { value, message } = await task.fetch(`/api/extensions/${action}`, {
+                method: 'POST', headers: getRequestHeaders(),
+                body: JSON.stringify({ extensionName: externalId, global: isGlobal }),
+            }, async response => {
+                if (!response.ok) return { message: await response.text() || `Extension ${action} failed (${response.status}).` };
+                return { value: action === 'update' ? normalizeRepositoryUpdateResult(await response.json()) : undefined };
+            }, remaining);
+            if (!message) return value;
+
+            // Only retry explicit rejections before files were applied. A lost
+            // response or a timeout leaves the outcome unknown.
+            const failure = tauri && tauriWriteFailure(action, message);
+            if (failure) {
+                const delay = failure.delays[attempt];
+                if (!delay || Date.now() + delay >= deadline) throw new Error(failure.hint, { cause: message });
+                await new Promise((resolve, reject) => {
+                    const wait = task.track('repository-retry', () => reject(task.signal.reason));
+                    task.timeout(() => { wait.release(); resolve(); }, delay);
+                });
+                continue;
+            }
+            if (tauri || action === 'delete') throw new Error(message);
             const hint = toInternalId(externalId) === SELF_ID
                 ? '如果终端报告无有效 Git HEAD 或 ZIP 安装，请使用本插件 tools/install.mjs 同目录覆盖安装。'
                 : '如果目标扩展无有效 Git HEAD，请使用该扩展自己的安装/恢复方式；本插件覆盖工具仅适用于更新器自身。';
-            throw new Error(`${message || `Extension update failed (${response.status}).`} ${hint} 网络失败请单独检查连接。`);
+            throw new Error(`${message} ${hint} 网络失败请单独检查连接。`);
         }
-        return normalizeRepositoryUpdateResult(await response.json());
-    }, REPOSITORY_REQUEST_TIMEOUT);
+    }
+    if (!tauri) return send();
+    const result = tauriWriteTail.then(send);
+    tauriWriteTail = result.then(() => {}, () => {});
+    return result;
 }
 
-async function deleteRepository(externalId, isGlobal, task) {
-    return task.fetch('/api/extensions/delete', {
-        method: 'POST', headers: getRequestHeaders(),
-        body: JSON.stringify({ extensionName: externalId, global: isGlobal }),
-    }, async response => {
-        if (!response.ok) throw new Error(await response.text() || `Extension deletion failed (${response.status}).`);
-    }, REPOSITORY_REQUEST_TIMEOUT);
+function updateRepository(externalId, isGlobal, task) {
+    return writeRepository('update', externalId, isGlobal, task);
+}
+
+function deleteRepository(externalId, isGlobal, task) {
+    return writeRepository('delete', externalId, isGlobal, task);
 }
 
 function removeExtensionStyles(internalId, manifest) {
@@ -1653,6 +1697,7 @@ async function updateOne(rawId, button = null, options = {}) {
             allowAutoRestart,
         };
     } catch (error) {
+        if (!repositoryUpdated && task.signal.aborted) throw error;
         console.error(LOG_PREFIX, `Failed to update ${externalId}:`, error);
         if (repositoryUpdated && updateVerified) {
             const displayName = newManifest?.display_name ?? oldManifest?.display_name ?? externalId;
@@ -1690,7 +1735,7 @@ async function updateOne(rawId, button = null, options = {}) {
                 updateVerified: false,
             };
         }
-        if (!options.quiet) notify('error', `${externalId} 更新失败：${error.message}`);
+        if (!options.quiet) notify('error', `${oldManifest?.display_name || externalId} 更新失败：${error.message}`);
         return { status: 'failed', error, updateVerified: false };
     } finally {
         if (freshGraph && !graphActivated) freshGraph.dispose();

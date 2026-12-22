@@ -1,12 +1,12 @@
 {
   "schema": 1,
   "name": "sillytavern-extension-hot-reload",
-  "version": "2.0.2",
+  "version": "2.0.3",
   "files": [
     {
       "path": "CHANGELOG.md",
-      "size": 16689,
-      "sha256": "9b9ce66157324fbff9c430f2ee5a0a0209fb1d451e8c806b8fa32b1e83badc8c"
+      "size": 17036,
+      "sha256": "b570883c648a315c60e38e77a77530b799d0b101f7a7bd0294ce5e2b2c0903fa"
     },
     {
       "path": "HOT_RELOAD_PROTOCOL.md",
@@ -20,8 +20,8 @@
     },
     {
       "path": "README.md",
-      "size": 9571,
-      "sha256": "8d546320d84dc79067994accdb634eb42eefc7b9919b1e441ba89193bd06b63b"
+      "size": 10207,
+      "sha256": "3c40ed17b830553f3238130415073e55e1e02e0e4ae9f1689af228b5cf4f55d7"
     },
     {
       "path": "VALIDATION.md",
@@ -30,8 +30,8 @@
     },
     {
       "path": "index.js",
-      "size": 92084,
-      "sha256": "83f2bcb2133ef73d712581a9fcc880f835dafc2d03baf260664ff3411b11ede0"
+      "size": 94515,
+      "sha256": "805c1e9d94db51b2967a7b752a6f17138816a1015ff80f68ea7e42fd884eaaae"
     },
     {
       "path": "lib/core.js",
@@ -56,12 +56,12 @@
     {
       "path": "manifest.json",
       "size": 488,
-      "sha256": "952a310b84d216dd2d5a0b607b73d010837844010536f5cd9fe4b93b1b517b76"
+      "sha256": "b65b9622b7aabc1923468167b55bd89e48a917926a5ae7ed2d0fbab5976cc8fc"
     },
     {
       "path": "package.json",
       "size": 463,
-      "sha256": "c74027f9a80c5add649dcbabf0b1f995f81102756a8023f7523aff7a9f755fdc"
+      "sha256": "f3e75b4cd73a92124bea28f15cd038b278291301dd9bb275181500da09e10a59"
     },
     {
       "path": "style.css",
@@ -104,6 +104,11 @@
       "sha256": "5be46b424308fc083bb71cc560baebd065a28d3ec2103ffd40c84471dd7e3c77"
     },
     {
+      "path": "test/repository.test.js",
+      "size": 6418,
+      "sha256": "eeee1466e9a1a3c395dbc07233dafbbf877f96f237119bb22364f4c7c541d1a9"
+    },
+    {
       "path": "test/runtime-supervisor.test.js",
       "size": 4964,
       "sha256": "f216777ebc8d7c59736475b343f3ea4f732c8b9b6594f2ee6aff183ea76a7d7e"
@@ -115,8 +120,8 @@
     },
     {
       "path": "test/update-flow.test.js",
-      "size": 16748,
-      "sha256": "1f36d46c74726b527da2ccc2bb3ed83cebc50adf7b53ea0da334bf81f15c96b7"
+      "size": 17331,
+      "sha256": "ae160076b25e096c32aefb60cf90a1feb331ba03734dda40ab6badd80f04b7e6"
     },
     {
       "path": "tools/install.mjs",

@@ -67,6 +67,16 @@ test('no-refresh policy cannot force a script without a cleanup hook', async () 
     assert.equal(f.context.pendingApplications.size, 1);
 });
 
+test('repository errors identify the extension by display name and leave the old runtime alone', async () => {
+    const f = fixture({ updateRepository: async () => { throw new Error('Git 无法锁定 shallow 文件'); } });
+    f.oldManifest.display_name = '缓存记忆';
+    const result = await f.update('/-');
+    assert.equal(result.status, 'failed');
+    assert.deepEqual(f.calls, [['notify', 'error', '缓存记忆 更新失败：Git 无法锁定 shallow 文件']]);
+    assert.equal(f.context.updating.size, 0);
+    assert.equal(f.context.pendingApplications.size, 0);
+});
+
 test('cleanup-enabled modules prepare first, stop old code and retain only the new namespace', async () => {
     const f = withHooks();
     const result = await f.update('Demo');
