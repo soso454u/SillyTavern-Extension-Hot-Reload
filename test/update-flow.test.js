@@ -58,6 +58,36 @@ test('helper without cleanup remains untouched in both policies, preserving its 
     }
 });
 
+test('TT local recovery verifies the active scope and manifest, never activating over the global runtime', async () => {
+    for (const [type, version, expected] of [
+        ['local', '2', 'needs-page-reload'], ['global', '2', 'updated-unverified'], ['local', '1', 'updated-unverified'],
+    ]) {
+        let writes = 0;
+        const f = withHooks({ updateRepository: async () => { writes++; return { installedForUser: true, version }; } });
+        f.context.runAction = (label, callback) => f.supervisor.run(label, task => {
+            task.fetch = async url => {
+                assert.equal(url, '/api/extensions/discover');
+                return [{ name: 'third-party/Demo', type }];
+            };
+            return callback(task);
+        });
+        const result = await f.update('Demo');
+        assert.equal(result.status, expected);
+        assert.equal(core.shouldAutoRestartUpdate(result), false);
+        assert.equal(f.calls.some(([name]) => ['cleanup', 'hook', 'prepare'].includes(name)), false);
+        assert.equal((await f.update('Demo')).status, 'needs-page-reload');
+        assert.equal(writes, 1);
+    }
+});
+
+test('declining TT local recovery does not update files or touch the running extension', async () => {
+    const f = fixture({ updateRepository: async () => ({ cancelled: true }) });
+    assert.equal((await f.update('Demo')).status, 'cancelled');
+    assert.deepEqual(f.calls, []);
+    assert.equal(f.context.updating.size, 0);
+    assert.equal(f.context.pendingApplications.size, 0);
+});
+
 test('no-refresh policy cannot force a script without a cleanup hook', async () => {
     const f = fixture();
     const result = await f.update('Demo');

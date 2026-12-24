@@ -1,12 +1,12 @@
 {
   "schema": 1,
   "name": "sillytavern-extension-hot-reload",
-  "version": "2.0.3",
+  "version": "2.0.4",
   "files": [
     {
       "path": "CHANGELOG.md",
-      "size": 17036,
-      "sha256": "b570883c648a315c60e38e77a77530b799d0b101f7a7bd0294ce5e2b2c0903fa"
+      "size": 17396,
+      "sha256": "dab9e487a16373eed6c516c1f745c137e9724b6c3bf6180c561aef878c299a37"
     },
     {
       "path": "HOT_RELOAD_PROTOCOL.md",
@@ -20,8 +20,8 @@
     },
     {
       "path": "README.md",
-      "size": 10207,
-      "sha256": "3c40ed17b830553f3238130415073e55e1e02e0e4ae9f1689af228b5cf4f55d7"
+      "size": 10788,
+      "sha256": "788535a779bc2a6f967eed11124f9d0e5c177328a0acdf645cd159946eade5c1"
     },
     {
       "path": "VALIDATION.md",
@@ -30,8 +30,8 @@
     },
     {
       "path": "index.js",
-      "size": 94515,
-      "sha256": "805c1e9d94db51b2967a7b752a6f17138816a1015ff80f68ea7e42fd884eaaae"
+      "size": 100046,
+      "sha256": "7f177aa6825d26c39e147dedc9e936adf17192da74f0174f1bb7d48d178bb8b8"
     },
     {
       "path": "lib/core.js",
@@ -56,12 +56,12 @@
     {
       "path": "manifest.json",
       "size": 488,
-      "sha256": "b65b9622b7aabc1923468167b55bd89e48a917926a5ae7ed2d0fbab5976cc8fc"
+      "sha256": "c6aa392327c7a58ca9f50f2bc69b731af5e03e8a73a4ea16d7d7e9db99eb730f"
     },
     {
       "path": "package.json",
       "size": 463,
-      "sha256": "f3e75b4cd73a92124bea28f15cd038b278291301dd9bb275181500da09e10a59"
+      "sha256": "ff579a44288cc71ec72b9fd54592640985f6afb19167bff82f16bb9c4c1b036f"
     },
     {
       "path": "style.css",
@@ -105,8 +105,8 @@
     },
     {
       "path": "test/repository.test.js",
-      "size": 6418,
-      "sha256": "eeee1466e9a1a3c395dbc07233dafbbf877f96f237119bb22364f4c7c541d1a9"
+      "size": 10109,
+      "sha256": "74117fba3691f422faca2679d2ef4abbb8de2eb49f114bb1ea0b5a39f7813b28"
     },
     {
       "path": "test/runtime-supervisor.test.js",
@@ -120,8 +120,8 @@
     },
     {
       "path": "test/update-flow.test.js",
-      "size": 17331,
-      "sha256": "ae160076b25e096c32aefb60cf90a1feb331ba03734dda40ab6badd80f04b7e6"
+      "size": 18859,
+      "sha256": "d31f0a8458cfddbbd742f8b42c047d42ea71363777bbb1d5d0b1997df698e5c7"
     },
     {
       "path": "tools/install.mjs",

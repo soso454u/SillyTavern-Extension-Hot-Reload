@@ -13,12 +13,19 @@ const network = 'Internal server error: Failed to prepare Git fetch: An IO error
 const failure = message => new Response(message, { status: message === conflict ? 409 : 500 });
 const success = () => Response.json({ isUpToDate: false, shortCommitHash: '1234567' });
 
-function fixture(respond, tauri = true) {
-    const calls = [], delays = [];
+const selene = { remoteUrl: 'https://github.com/soso454u/-', currentBranchName: 'main',
+    currentCommitHash: 'a'.repeat(40), isUpToDate: false };
+function fixture(respond, tauri = true, { version = null, confirm = 0 } = {}) {
+    const calls = [], delays = [], checks = [], prompts = [];
     let started;
     const retryStarted = new Promise(resolve => { started = resolve; });
     const api = vm.runInNewContext(code + '\n({ updateRepository, deleteRepository })', {
         __TAURITAVERN__: tauri ? {} : undefined, SELF_ID: 'third-party/Self',
+        escapeHtml: value => value, log() {}, POPUP_RESULT: { AFFIRMATIVE: 1, NEGATIVE: 0 }, POPUP_TYPE: { CONFIRM: 2 },
+        Popup: class {
+            constructor(text, type, value, options) { prompts.push({ text, options }); }
+            async show() { return confirm; }
+        },
         REPOSITORY_REQUEST_TIMEOUT: 120000, getRequestHeaders: () => ({}), normalizeRepositoryUpdateResult, toInternalId,
     });
     const supervisor = createRuntimeSupervisor({
@@ -30,12 +37,16 @@ function fixture(respond, tauri = true) {
             return setTimeout(fn, 0);
         },
         async fetch(url, init) {
+            if (url === '/api/extensions/version') {
+                checks.push(JSON.parse(init.body));
+                return Response.json(version);
+            }
             calls.push([url, JSON.parse(init.body)]);
             return respond(calls.length);
         },
     });
-    return { calls, delays, supervisor, retryStarted,
-        update: id => supervisor.run('update', task => api.updateRepository(id, true, task)),
+    return { calls, checks, prompts, delays, supervisor, retryStarted,
+        update: (id, global = true, options) => supervisor.run('update', task => api.updateRepository(id, global, task, options)),
         remove: id => supervisor.run('delete', task => api.deleteRepository(id, false, task)) };
 }
 
@@ -60,7 +71,7 @@ test('TT serializes different extensions and deletion through response consumpti
 
 for (const [message, delays, hint] of [
     [conflict, [500, 1000, 2000, 4000], /同步/],
-    [shallow, [1000, 2000], /shallow/],
+    [shallow, [1500], /shallow/],
     [network, [1500], /网络/],
 ]) {
     test('TT bounds retries and preserves the original cause for ' + message, async () => {
@@ -115,6 +126,60 @@ test('ordinary SillyTavern keeps independent requests and existing recovery guid
     assert.equal(f.calls.length, 2);
     await Promise.all([assert.rejects(results[0], /Git HEAD/), assert.rejects(results[1], /tools\/install.mjs/)]);
     assert.deepEqual(f.delays, []);
+    assert.deepEqual(f.checks, []);
+});
+
+test('TT skips writes only for a confirmed current Git revision', async () => {
+    const f = fixture(success, true, { version: { ...selene, isUpToDate: true } });
+    const result = await f.update('/-', false);
+    assert.equal(result.isUpToDate, true);
+    assert.equal(result.shortCommitHash, 'aaaaaaa');
+    assert.deepEqual(f.checks, [{ extensionName: '/-', global: false }]);
+    assert.deepEqual(f.calls, []);
+    const unmanaged = fixture(success, true, { version: { isUpToDate: true, currentCommitHash: '', remoteUrl: '' } });
+    assert.equal((await unmanaged.update('/-')).isUpToDate, false);
+    assert.equal(unmanaged.calls.length, 1);
+});
+
+test('persistent TT lock on global Selene offers the same repository and branch in local scope only', async () => {
+    const f = fixture(n => n <= 2 ? failure(shallow) : Response.json({ folderName: '-', version: '2.10.182' }),
+        true, { version: selene, confirm: 1 });
+    const result = await f.update('/-');
+    assert.equal(result.installedForUser, true);
+    assert.equal(result.version, '2.10.182');
+    assert.equal(f.prompts.length, 1);
+    assert.equal(f.prompts[0].options.defaultResult, 0);
+    assert.ok(f.prompts[0].text.includes(selene.remoteUrl));
+    assert.deepEqual(f.calls, [
+        ['/api/extensions/update', { extensionName: '/-', global: true }],
+        ['/api/extensions/update', { extensionName: '/-', global: true }],
+        ['/api/extensions/install', { url: selene.remoteUrl, branch: 'main', global: false }],
+    ]);
+    assert.equal(f.supervisor.state, 'IDLE');
+});
+
+test('TT does not install on decline, batch, local scope, untrusted source or mismatched directory', async () => {
+    const f = fixture(() => failure(shallow), true, { version: selene });
+    assert.equal((await f.update('/-')).cancelled, true);
+    assert.equal(f.calls.length, 2);
+    for (const [global, quiet, remoteUrl] of [
+        [true, true, selene.remoteUrl], [false, false, selene.remoteUrl],
+        [true, false, 'https://github.com/soso454u/other'], [true, false, 'https://github.com@other.test/soso454u/-'],
+    ]) {
+        const blocked = fixture(() => failure(shallow), true, { version: { ...selene, remoteUrl }, confirm: 1 });
+        await assert.rejects(blocked.update('/-', global, { quiet }), { code: 'TT_SHALLOW_LOCK' });
+        assert.equal(blocked.prompts.length, 0);
+        assert.equal(blocked.calls.length, 2);
+    }
+});
+
+test('TT install errors and unexpected folder names do not trigger a delete or a second install', async () => {
+    for (const response of [failure('Extension already exists'), Response.json({ folderName: 'other' })]) {
+        const f = fixture(n => n <= 2 ? failure(shallow) : response, true, { version: selene, confirm: 1 });
+        await assert.rejects(f.update('/-'), /already exists|安装目录/);
+        assert.equal(f.calls.length, 3);
+        assert.equal(f.calls.at(-1)[0], '/api/extensions/install');
+    }
 });
 
 test('a second tap on a disabled update icon cannot fall through to the native updater', () => {

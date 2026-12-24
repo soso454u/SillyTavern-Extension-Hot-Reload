@@ -33,13 +33,13 @@ import {
     stripRestartNavigationToken,
     toInternalId,
     withCacheBuster,
-} from './lib/core.js?v=2.0.3';
-import { createRuntimeSupervisor } from './lib/runtime-supervisor.js?v=2.0.3';
+} from './lib/core.js?v=2.0.4';
+import { createRuntimeSupervisor } from './lib/runtime-supervisor.js?v=2.0.4';
 import { parse } from './vendor/es-module-lexer.js';
-import { prepareModuleGraph } from './lib/module-graph.js?v=2.0.3';
-import { isTavernHelperManifest, readTavernHelperVersion, usesStartupOnlyChatSurface } from './lib/core.js?v=2.0.3';
+import { prepareModuleGraph } from './lib/module-graph.js?v=2.0.4';
+import { isTavernHelperManifest, readTavernHelperVersion, usesStartupOnlyChatSurface } from './lib/core.js?v=2.0.4';
 
-const PLUGIN_VERSION = '2.0.3';
+const PLUGIN_VERSION = '2.0.4';
 const MODULE_ID = 'extension_hot_reload';
 const LOG_PREFIX = '[Extension Hot Reload]';
 const ROOT_ID = 'extension-hot-reload-settings';
@@ -445,7 +445,8 @@ function decorateManager(blocks = null, scopes = null) {
         if (!pending) continue;
         const button = block.querySelector('.btn_update');
         button?.classList.remove('displayNone');
-        if (button) button.title = pending.runtimeTouched
+        if (button && pending.installedForUser) button.title = '已安装当前用户版，请刷新页面';
+        else if (button) button.title = pending.runtimeTouched
             ? '运行时已部分变更，请手动刷新恢复'
             : '文件已更新，点击重试应用到当前页面';
     }
@@ -1156,7 +1157,7 @@ function tauriWriteFailure(action, message) {
     }
     if (action !== 'update') return null;
     if (/['"]?shallow['"]? file could not be locked|\bshallow\.lock\b.*(?:exists|locked)/i.test(message)) {
-        return { delays: [1000, 2000], hint: 'Git 无法锁定该扩展的 shallow 文件。请等其他更新结束后重试。若仍失败，请重启 TT 并检查该扩展的仓库。' };
+        return { code: 'TT_SHALLOW_LOCK', delays: [1500], hint: 'TT 无法锁定此扩展的 Git shallow 文件。若重启后仍失败，请先备份数据，再检查仓库锁文件和写入权限。' };
     }
     if (/Failed to prepare Git fetch:.*IO error occurred when talking to the server/i.test(message)) {
         return { delays: [1500], hint: 'TT 拉取更新时无法连接 Git 服务器，请检查网络或代理后重试。' };
@@ -1164,54 +1165,116 @@ function tauriWriteFailure(action, message) {
     return null;
 }
 
-function writeRepository(action, externalId, isGlobal, task) {
-    const tauri = Boolean(globalThis.__TAURITAVERN__);
-    async function send() {
-        const deadline = Date.now() + REPOSITORY_REQUEST_TIMEOUT;
-        for (let attempt = 0; ; attempt++) {
-            task.check();
-            const remaining = deadline - Date.now();
-            if (remaining <= 0) throw new Error('Request timed out');
-            const { value, message } = await task.fetch(`/api/extensions/${action}`, {
-                method: 'POST', headers: getRequestHeaders(),
-                body: JSON.stringify({ extensionName: externalId, global: isGlobal }),
-            }, async response => {
-                if (!response.ok) return { message: await response.text() || `Extension ${action} failed (${response.status}).` };
-                return { value: action === 'update' ? normalizeRepositoryUpdateResult(await response.json()) : undefined };
-            }, remaining);
-            if (!message) return value;
-
-            // Only retry explicit rejections before files were applied. A lost
-            // response or a timeout leaves the outcome unknown.
-            const failure = tauri && tauriWriteFailure(action, message);
-            if (failure) {
-                const delay = failure.delays[attempt];
-                if (!delay || Date.now() + delay >= deadline) throw new Error(failure.hint, { cause: message });
-                await new Promise((resolve, reject) => {
-                    const wait = task.track('repository-retry', () => reject(task.signal.reason));
-                    task.timeout(() => { wait.release(); resolve(); }, delay);
-                });
-                continue;
-            }
-            if (tauri || action === 'delete') throw new Error(message);
-            const hint = toInternalId(externalId) === SELF_ID
-                ? '如果终端报告无有效 Git HEAD 或 ZIP 安装，请使用本插件 tools/install.mjs 同目录覆盖安装。'
-                : '如果目标扩展无有效 Git HEAD，请使用该扩展自己的安装/恢复方式；本插件覆盖工具仅适用于更新器自身。';
-            throw new Error(`${message} ${hint} 网络失败请单独检查连接。`);
-        }
-    }
-    if (!tauri) return send();
+function queueRepositoryWrite(send) {
+    if (!globalThis.__TAURITAVERN__) return send();
     const result = tauriWriteTail.then(send);
     tauriWriteTail = result.then(() => {}, () => {});
     return result;
 }
 
-function updateRepository(externalId, isGlobal, task) {
-    return writeRepository('update', externalId, isGlobal, task);
+async function writeRepository(action, body, task) {
+    const tauri = Boolean(globalThis.__TAURITAVERN__);
+    const deadline = Date.now() + REPOSITORY_REQUEST_TIMEOUT;
+    for (let attempt = 0; ; attempt++) {
+        task.check();
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) throw new Error('Request timed out');
+        const { value, message } = await task.fetch(`/api/extensions/${action}`, {
+            method: 'POST', headers: getRequestHeaders(),
+            body: JSON.stringify(body),
+        }, async response => {
+            if (!response.ok) return { message: await response.text() || `Extension ${action} failed (${response.status}).` };
+            if (action === 'delete') return {};
+            const data = await response.json();
+            return { value: action === 'update' ? normalizeRepositoryUpdateResult(data) : data };
+        }, remaining);
+        if (!message) return value;
+
+        // Only retry explicit rejections before files were applied. A lost
+        // response or a timeout leaves the outcome unknown.
+        const failure = tauri && tauriWriteFailure(action, message);
+        if (failure) {
+            const delay = failure.delays[attempt];
+            if (!delay || Date.now() + delay >= deadline) {
+                throw Object.assign(new Error(failure.hint, { cause: message }), { code: failure.code });
+            }
+            await new Promise((resolve, reject) => {
+                const wait = task.track('repository-retry', () => reject(task.signal.reason));
+                task.timeout(() => { wait.release(); resolve(); }, delay);
+            });
+            continue;
+        }
+        if (tauri || action === 'delete') throw new Error(message);
+        const hint = toInternalId(body.extensionName) === SELF_ID
+            ? '如果终端报告无有效 Git HEAD 或 ZIP 安装，请使用本插件 tools/install.mjs 同目录覆盖安装。'
+            : '如果目标扩展无有效 Git HEAD，请使用该扩展自己的安装/恢复方式；本插件覆盖工具仅适用于更新器自身。';
+        throw new Error(`${message} ${hint} 网络失败请单独检查连接。`);
+    }
+}
+
+async function confirmRepositoryAction(popup, task, timeoutMessage) {
+    const resource = task.track('confirmation-popup', () => {
+        const closing = popup.complete?.(POPUP_RESULT.CANCELLED ?? 0);
+        closing?.catch?.(error => console.warn(LOG_PREFIX, 'Could not close confirmation popup:', String(error?.message ?? error)));
+    });
+    const confirmation = await task.race(popup.show(), 300000, timeoutMessage);
+    resource.release();
+    task.check();
+    return confirmation === POPUP_RESULT.AFFIRMATIVE;
+}
+
+// TT checks remote refs without fetching into .git. Unmanaged directories
+// also report "up to date" but have no deployed commit or source.
+async function readTauriVersion(externalId, isGlobal, task) {
+    try {
+        const data = await task.fetch('/api/extensions/version', {
+            method: 'POST', headers: getRequestHeaders(),
+            body: JSON.stringify({ extensionName: externalId, global: isGlobal }),
+        }, response => response.ok ? response.json() : null);
+        if (typeof data?.isUpToDate === 'boolean' && typeof data.currentCommitHash === 'string' && /^[a-f0-9]{40}$/i.test(data.currentCommitHash)
+            && typeof data.remoteUrl === 'string' && data.remoteUrl && typeof data.currentBranchName === 'string'
+            && data.currentBranchName.trim()) return data;
+    } catch (error) {
+        task.check();
+        log('TT version check failed', error);
+    }
+    return null;
+}
+
+async function updateRepository(externalId, isGlobal, task, { quiet, displayName } = {}) {
+    let version;
+    try {
+        return await queueRepositoryWrite(async () => {
+            task.check();
+            if (globalThis.__TAURITAVERN__) {
+                version = await readTauriVersion(externalId, isGlobal, task);
+                task.check();
+                if (version?.isUpToDate) return { isUpToDate: true, shortCommitHash: version.currentCommitHash.slice(0, 7) };
+            }
+            return writeRepository('update', { extensionName: externalId, global: isGlobal }, task);
+        });
+    } catch (error) {
+        if (error?.code !== 'TT_SHALLOW_LOCK' || !isGlobal || quiet || !version) throw error;
+        task.check();
+        // Never take the install source from the manifest or a guessed repository.
+        const { remoteUrl: url, currentBranchName: branch } = version;
+        const repo = /^https:\/\/github\.com\/[\w-]+\/([\w.-]+)\/?$/i.exec(url);
+        if (!repo || '/' + repo[1].replace(/\.git$/, '') !== externalId || !/^[\w./-]+$/.test(branch)) throw error;
+        const popup = new Popup(
+            `<b>${escapeHtml(displayName || externalId)} 的全局仓库被锁定</b>`
+            + `<p>是否从原仓库安装当前用户版？刷新后 TT 将优先使用它，后续更新只影响当前用户。全局版保留，扩展目录内的自定义文件不会复制。</p>`
+            + `<p>${escapeHtml(url)}<br>分支或标签：${escapeHtml(branch)}</p>请仅安装你信任的代码。`,
+            POPUP_TYPE.CONFIRM, '', { okButton: '安装当前用户版', cancelButton: '取消', defaultResult: POPUP_RESULT.NEGATIVE },
+        );
+        if (!await confirmRepositoryAction(popup, task, '安装确认已超时。')) return { cancelled: true };
+        const installed = await queueRepositoryWrite(() => writeRepository('install', { url, branch, global: false }, task));
+        if (installed?.folderName !== externalId.slice(1)) throw new Error('TT 未确认安装目录，请刷新后检查扩展，避免重复安装。');
+        return { installedForUser: true, version: installed.version };
+    }
 }
 
 function deleteRepository(externalId, isGlobal, task) {
-    return writeRepository('delete', externalId, isGlobal, task);
+    return queueRepositoryWrite(() => writeRepository('delete', { extensionName: externalId, global: isGlobal }, task));
 }
 
 function removeExtensionStyles(internalId, manifest) {
@@ -1247,6 +1310,10 @@ async function confirmAndDelete(rawId, button, task) {
     if (updating.has(externalId)) return;
 
     const internalId = toInternalId(externalId);
+    if (pendingApplications.get(internalId)?.installedForUser) {
+        notify('warning', '扩展安装位置已变化，请刷新后再删除。');
+        return;
+    }
     const manifest = await getManifest(internalId, task);
     if (!manifest) {
         notify('error', `找不到 ${externalId} 的 manifest。`);
@@ -1259,14 +1326,7 @@ async function confirmAndDelete(rawId, button, task) {
         ? [{ id: 'extension_delete_cleanup', label: '同时清理扩展保存的数据', defaultState: false }]
         : null;
     const popup = new Popup(`确定要删除 ${escapeHtml(displayName)} 吗？`, POPUP_TYPE.CONFIRM, '', { customInputs });
-    const popupResource = task.track('confirmation-popup', () => {
-        const closing = popup.complete?.(POPUP_RESULT.CANCELLED ?? 0);
-        closing?.catch?.(error => console.warn(LOG_PREFIX, 'Could not close confirmation popup:', String(error?.message ?? error)));
-    });
-    const confirmation = await task.race(popup.show(), 300000, '删除确认已超时。');
-    popupResource.release();
-    task.check();
-    if (confirmation !== POPUP_RESULT.AFFIRMATIVE) return;
+    if (!await confirmRepositoryAction(popup, task, '删除确认已超时。')) return;
 
     const shouldClean = hasCleanHook && Boolean(popup.inputResults?.get('extension_delete_cleanup'));
     const isDisabled = extension_settings.disabledExtensions?.includes(internalId) ?? false;
@@ -1474,6 +1534,11 @@ async function updateOne(rawId, button = null, options = {}) {
     }
 
     const internalId = toInternalId(externalId);
+    if (pendingApplications.get(internalId)?.installedForUser) {
+        const message = '已安装当前用户版，请刷新后再更新。';
+        if (!options.quiet) notify('warning', message);
+        return { status: 'needs-page-reload', message, allowAutoRestart: false, displayName: externalId };
+    }
     if (pendingApplications.get(internalId)?.runtimeTouched) {
         const message = `${externalId} 上次热载入后运行时已部分变更，请手动刷新恢复后再更新。`;
         if (!options.quiet) notify('warning', message);
@@ -1527,7 +1592,8 @@ async function updateOne(rawId, button = null, options = {}) {
             cleanupHook: cleanupHook?.name,
         });
         task.check();
-        result = await updateRepository(externalId, isGlobal, task);
+        result = await updateRepository(externalId, isGlobal, task, { quiet: options.quiet, displayName: oldManifest.display_name });
+        if (result.cancelled) return { status: 'cancelled', updateVerified: false };
         const token = `${result.shortCommitHash ?? 'updated'}-${Date.now()}`;
         if (result.isUpToDate && !pendingApplications.has(internalId)) {
             const runningVersion = forceReload && isHelper && !isDisabled ? readTavernHelperVersion(globalThis) : null;
@@ -1540,10 +1606,23 @@ async function updateOne(rawId, button = null, options = {}) {
             }
         }
         repositoryUpdated = true;
-        pendingApplications.set(internalId, { runtimeTouched: false });
+        pendingApplications.set(internalId, { runtimeTouched: false, installedForUser: result.installedForUser });
 
         await evictExtensionAssetCaches(internalId, task);
         newManifest ??= await fetchFreshManifest(internalId, token, task);
+        if (result.installedForUser) {
+            // The host still points at the global installation until discovery
+            // runs again. Never run the new entry against the old instance.
+            const inventory = await task.fetch('/api/extensions/discover', { cache: 'no-store' }, response => response.ok ? response.json() : null);
+            const active = Array.isArray(inventory) && inventory.find(item => item.name === internalId);
+            if (active?.type !== 'local' || !result.version || newManifest.version !== result.version) {
+                throw new Error('当前用户版的安装位置或版本未验证。');
+            }
+            const displayName = newManifest.display_name || externalId;
+            const message = `${displayName} 已安装当前用户版 v${result.version}，全局版保留。请完整刷新页面后使用。`;
+            notify('warning', message);
+            return { status: 'needs-page-reload', result, message, displayName, updateVerified: true, allowAutoRestart: false };
+        }
         updateVerified = true;
         const manifestStructureChanges = findManifestStructureChanges(oldManifest, newManifest);
         if (internalId === SELF_ID || (!isDisabled && (reloadCounts.get(internalId) ?? 0) >= MAX_HOT_RELOADS)) {
@@ -1724,7 +1803,9 @@ async function updateOne(rawId, button = null, options = {}) {
         }
         if (repositoryUpdated) {
             const displayName = oldManifest?.display_name ?? externalId;
-            const message = `${displayName} 的更新接口已返回成功，但无法验证新版 manifest；为避免失败后误重启，本次不会自动重启。请重新打开扩展管理器确认版本，必要时手动刷新。`;
+            const message = result?.installedForUser
+                ? `TT 已返回安装成功，但未能核实 ${displayName} 的当前用户版。请刷新并核对安装位置和版本，避免重复安装。`
+                : `${displayName} 的更新接口已返回成功，但无法验证新版 manifest；为避免失败后误重启，本次不会自动重启。请重新打开扩展管理器确认版本，必要时手动刷新。`;
             if (!options.quiet) notify('warning', message);
             return {
                 status: 'updated-unverified',
@@ -1736,7 +1817,7 @@ async function updateOne(rawId, button = null, options = {}) {
             };
         }
         if (!options.quiet) notify('error', `${oldManifest?.display_name || externalId} 更新失败：${error.message}`);
-        return { status: 'failed', error, updateVerified: false };
+        return { status: 'failed', error, displayName: oldManifest?.display_name || externalId, updateVerified: false };
     } finally {
         if (freshGraph && !graphActivated) freshGraph.dispose();
         updating.delete(externalId);
@@ -1811,7 +1892,9 @@ async function updateAllInstalled(button, options = {}) {
         [failed, '失败或未确认'],
         [count('busy'), '正在处理中'],
     ].filter(([total]) => total > 0).map(([total, label]) => `${total} 个${label}`).join('，');
-    notify(failed || pending ? 'warning' : 'success', `${summary}。`, '检查更新完成');
+    const locked = results.filter(item => item.error?.code === 'TT_SHALLOW_LOCK');
+    const hint = locked.length ? ` ${locked[0].displayName}${locked.length > 1 ? ' 等扩展' : ''} 的 Git 仓库被锁定，请单独更新以检查恢复选项。` : '';
+    notify(failed || pending ? 'warning' : 'success', `${summary}。${hint}`, '检查更新完成');
     if (restart.length) {
         await requestSeamlessRestart(restart.map((item) => item.displayName));
     }
